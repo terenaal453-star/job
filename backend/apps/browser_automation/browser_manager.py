@@ -31,6 +31,10 @@ def is_linux() -> bool:
     return platform.system().lower() == "linux"
 
 
+def is_macos() -> bool:
+    return platform.system().lower() == "darwin"
+
+
 def _safe_segment(raw: str, fallback: str = "default") -> str:
     cleaned = re.sub(r"[^a-z0-9._-]+", "_", (raw or fallback).lower()).strip("._-")
     return cleaned[:64] or fallback
@@ -115,6 +119,16 @@ def find_system_chrome() -> str | None:
             w = shutil.which(cmd)
             if w:
                 candidates.append(w)
+    elif is_macos():
+        candidates.extend([
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            str(Path.home() / "Applications" / "Google Chrome.app" / "Contents" / "MacOS" / "Google Chrome"),
+        ])
+        for cmd in ("google-chrome", "chromium"):
+            w = shutil.which(cmd)
+            if w:
+                candidates.append(w)
     else:
         candidates.extend([
             "/usr/bin/google-chrome",
@@ -146,6 +160,9 @@ def find_firefox_binary() -> str | None:
                 if p.is_file():
                     return str(p)
         return shutil.which("firefox.exe") or shutil.which("firefox")
+    if is_macos():
+        p = Path("/Applications/Firefox.app/Contents/MacOS/firefox")
+        return str(p) if p.is_file() else shutil.which("firefox")
     p = Path("/usr/bin/firefox")
     return str(p) if p.is_file() else shutil.which("firefox")
 
@@ -163,13 +180,15 @@ def install_command_hint() -> str:
 
 def interactive_display_available() -> bool:
     """
-    On native Windows interactive sessions, GUI browsers launch directly without
-    DISPLAY / WAYLAND_DISPLAY. Detect Session 0 only when identifiable.
+    On native Windows and macOS interactive sessions, GUI browsers launch directly
+    without DISPLAY / WAYLAND_DISPLAY. Detect Windows Session 0 when identifiable.
     """
     if is_windows():
         sess = os.environ.get("SESSIONNAME", "").lower()
         if sess == "services":
             return False
+        return True
+    if is_macos():
         return True
     return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 

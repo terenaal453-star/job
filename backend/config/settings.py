@@ -115,6 +115,12 @@ ASGI_APPLICATION = "config.asgi.application"
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 DB_IS_POSTGRES = False
 
+# Optional persistent data root (used by Desktop app: %LOCALAPPDATA%\JobPilot,
+# ~/.local/share/JobPilot, or ~/Library/Application Support/JobPilot)
+DATA_ROOT_ENV = os.getenv("JOBPILOT_DATA_DIR", "").strip()
+DATA_ROOT = Path(DATA_ROOT_ENV).expanduser().resolve() if DATA_ROOT_ENV else BASE_DIR
+DATA_ROOT.mkdir(parents=True, exist_ok=True)
+
 if DATABASE_URL and DATABASE_URL.startswith(("postgres://", "postgresql://")):
     parsed = urlparse(DATABASE_URL)
     DB_IS_POSTGRES = True
@@ -133,7 +139,7 @@ else:
     DATABASES = {
         "default": {
             "ENGINE": "django.db.backends.sqlite3",
-            "NAME": BASE_DIR / "db.sqlite3",
+            "NAME": DATA_ROOT / "db.sqlite3",
             "OPTIONS": {"timeout": 30},
         }
     }
@@ -165,23 +171,23 @@ USE_TZ = True
 STATIC_URL = "/static/"
 STATIC_ROOT = BASE_DIR / "staticfiles"
 
-MEDIA_ROOT = Path(os.getenv("MEDIA_ROOT", str(BASE_DIR / "media")))
+MEDIA_ROOT = Path(os.getenv("MEDIA_ROOT", str(DATA_ROOT / "media")))
 if not MEDIA_ROOT.is_absolute():
-    MEDIA_ROOT = (BASE_DIR / MEDIA_ROOT).resolve()
+    MEDIA_ROOT = (DATA_ROOT / MEDIA_ROOT).resolve()
 MEDIA_ROOT.mkdir(parents=True, exist_ok=True)
 MEDIA_URL = "/protected-media/"
 
-EXPORT_ROOT = Path(os.getenv("EXPORT_ROOT", str(BASE_DIR / "exports")))
+EXPORT_ROOT = Path(os.getenv("EXPORT_ROOT", str(DATA_ROOT / "exports")))
 if not EXPORT_ROOT.is_absolute():
-    EXPORT_ROOT = (BASE_DIR / EXPORT_ROOT).resolve()
+    EXPORT_ROOT = (DATA_ROOT / EXPORT_ROOT).resolve()
 EXPORT_ROOT.mkdir(parents=True, exist_ok=True)
 
-BROWSER_PROFILE_ROOT = Path(os.getenv("BROWSER_PROFILE_ROOT", str(BASE_DIR / "browser_profiles")))
+BROWSER_PROFILE_ROOT = Path(os.getenv("BROWSER_PROFILE_ROOT", str(DATA_ROOT / "browser_profiles")))
 if not BROWSER_PROFILE_ROOT.is_absolute():
-    BROWSER_PROFILE_ROOT = (BASE_DIR / BROWSER_PROFILE_ROOT).resolve()
+    BROWSER_PROFILE_ROOT = (DATA_ROOT / BROWSER_PROFILE_ROOT).resolve()
 BROWSER_PROFILE_ROOT.mkdir(parents=True, exist_ok=True)
 
-LOG_DIR = BASE_DIR / "logs"
+LOG_DIR = DATA_ROOT / "logs"
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"

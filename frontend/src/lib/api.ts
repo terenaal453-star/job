@@ -1,3 +1,13 @@
+export function getApiBase(): string {
+  if (typeof window !== "undefined") {
+    const injected = (window as unknown as { __JOBPILOT_API_BASE__?: string }).__JOBPILOT_API_BASE__;
+    if (injected && injected.trim()) return injected.replace(/\/+$/, "");
+  }
+  const envBase = process.env.NEXT_PUBLIC_API_BASE;
+  if (envBase && envBase.trim()) return envBase.replace(/\/+$/, "");
+  return "/api/v1";
+}
+
 const API_BASE = "/api/v1";
 
 function getCookie(name: string): string {
@@ -28,7 +38,7 @@ export async function ensureCsrf(timeoutMs = 20000): Promise<string> {
   if (!token) {
     try {
       const res = await fetchWithTimeout(
-        `${API_BASE}/auth/csrf/`,
+        `${getApiBase()}/auth/csrf/`,
         { credentials: "include" },
         timeoutMs
       );
@@ -162,7 +172,7 @@ export async function apiRequest<T = unknown>(
   let res: Response;
   try {
     res = await fetchWithTimeout(
-      `${API_BASE}${path}`,
+      `${getApiBase()}${path}`,
       {
         ...fetchOptions,
         method,

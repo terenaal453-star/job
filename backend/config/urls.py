@@ -7,13 +7,37 @@ from apps.applications import mock_ats
 
 
 def health_check(request):
+    import os
+    import platform
+    from django.conf import settings
+
     db_ok = True
     try:
         with connection.cursor() as cursor:
             cursor.execute("SELECT 1")
     except Exception:
         db_ok = False
-    return JsonResponse({"status": "ok" if db_ok else "degraded", "database": db_ok, "service": "jobpilot-backend"})
+
+    data_writable = os.access(settings.MEDIA_ROOT, os.W_OK)
+    browser_ok = False
+    try:
+        from apps.browser_automation.browser_manager import find_preferred_chromium
+
+        browser_ok = bool(find_preferred_chromium())
+    except Exception:
+        browser_ok = False
+
+    return JsonResponse(
+        {
+            "status": "ok" if db_ok else "degraded",
+            "database": db_ok,
+            "data_dir_writable": data_writable,
+            "browser_available": browser_ok,
+            "platform": platform.system().lower(),
+            "service": "jobpilot-backend",
+        },
+        status=200 if db_ok else 503,
+    )
 
 
 urlpatterns = [
