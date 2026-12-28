@@ -20,6 +20,7 @@ export interface UserPreferences {
   search_schedule: "manual" | "every_6h" | "every_12h" | "daily";
   auto_discover_on_upload: boolean;
   auto_submit_when_confident: boolean;
+  browser_engine?: "playwright" | "selenium";
   ai_provider: "local" | "ollama" | "openai";
   allow_external_ai: boolean;
   dark_mode: boolean;
@@ -32,8 +33,23 @@ export interface User {
   full_name: string;
   phone: string;
   location: string;
+  email_verified?: boolean;
+  mfa_enabled?: boolean;
+  is_staff?: boolean;
+  last_password_change_at?: string | null;
   date_joined: string;
   preferences: UserPreferences;
+}
+
+export interface SessionRecord {
+  id: string;
+  ip_address: string | null;
+  user_agent: string;
+  remember_me: boolean;
+  created_at: string;
+  last_seen_at: string;
+  expires_at: string | null;
+  is_current: boolean;
 }
 
 export interface FieldProvenance {

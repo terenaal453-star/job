@@ -364,6 +364,72 @@ def fetch_workable_jobs(company: Company, client: httpx.Client) -> list[dict]:
     return results
 
 
+def fetch_amazon_jobs(company: Company, client: httpx.Client) -> list[dict]:
+    """Official public Amazon Jobs search.json endpoint (no API key required)."""
+    loc_query = company.ats_board_token or "India"
+    url = "https://www.amazon.jobs/en/search.json"
+    resp = client.get(
+        url,
+        params={
+            "base_query": "software engineer",
+            "loc_query": loc_query,
+            "result_limit": 25,
+            "offset": 0,
+            "sort": "recent",
+        },
+        timeout=15.0,
+    )
+    resp.raise_for_status()
+    results = []
+    for item in resp.json().get("jobs", []):
+        job_path = item.get("job_path") or ""
+        apply_url = f"https://www.amazon.jobs{job_path}" if job_path.startswith("/") else job_path
+        desc = "\n".join(filter(None, [item.get("description"), item.get("basic_qualifications"), item.get("preferred_qualifications")]))
+        results.append({
+            "source_code": "company_careers",
+            "external_id": f"amazon-{item.get('id')}",
+            "title": item.get("title", ""),
+            "location": item.get("normalized_location") or item.get("location") or loc_query,
+            "description": desc,
+            "apply_url": apply_url,
+            "ats_platform": "amazon_jobs",
+            "published_at": item.get("posted_date"),
+        })
+    return results
+
+
+def fetch_atlassian_jobs(company: Company, client: httpx.Client) -> list[dict]:
+    """Public Atlassian Careers listings JSON endpoint (no API key required)."""
+    url = "https://www.atlassian.com/endpoint/careers/listings"
+    resp = client.get(url, timeout=15.0)
+    resp.raise_for_status()
+    raw = resp.json()
+    items = raw if isinstance(raw, list) else raw.get("listings", [])
+    results = []
+    for item in items:
+        locs = item.get("locations") or ([item.get("location")] if item.get("location") else [])
+        loc_str = ", ".join(str(l) for l in locs if l)
+        # Prioritize India / Remote roles so Indian candidates get relevant listings
+        if loc_str and not any(k in loc_str.lower() for k in ["india", "bengaluru", "bangalore", "remote", "anywhere", "apac"]):
+            continue
+        portal_post = item.get("portalJobPost") or {}
+        apply_url = item.get("applyUrl") or portal_post.get("portalUrl") or item.get("hostedUrl") or f"https://www.atlassian.com/company/careers/details/{item.get('id')}"
+        results.append({
+            "source_code": "company_careers",
+            "external_id": f"atlassian-{item.get('id')}",
+            "title": item.get("title", ""),
+            "location": loc_str or "India / Remote",
+            "work_mode": "remote" if item.get("isRemote") else "",
+            "description": item.get("overview") or item.get("description") or f"{item.get('title', '')} at Atlassian ({item.get('category', '')})",
+            "apply_url": apply_url,
+            "ats_platform": "atlassian_careers",
+            "published_at": item.get("postedDate"),
+        })
+        if len(results) >= 25:
+            break
+    return results
+
+
 def fetch_custom_career_jsonld_jobs(company: Company, client: httpx.Client) -> list[dict]:
     if not company.careers_url:
         return []
@@ -411,6 +477,8 @@ def sync_company_jobs(company: Company, client: httpx.Client | None = None) -> t
         "ashby": fetch_ashby_jobs,
         "smartrecruiters": fetch_smartrecruiters_jobs,
         "workable": fetch_workable_jobs,
+        "amazon_jobs": fetch_amazon_jobs,
+        "atlassian_careers": fetch_atlassian_jobs,
         "custom_jsonld": fetch_custom_career_jsonld_jobs,
     }
     fetcher = fetchers.get(company.ats_platform)
@@ -426,7 +494,7 @@ def sync_company_jobs(company: Company, client: httpx.Client | None = None) -> t
     try:
         items = fetcher(company, client)
         created_count = 0
-        for item in items[:80]:
+        for item in items[:25]:
             if not item.get("apply_url") or not item.get("title"):
                 continue
             _, created = save_normalized_job(item, company, source_obj)
@@ -1227,12 +1295,15 @@ def sync_careerjet_jobs(queries: list[str], location_hint: str, client: httpx.Cl
         return created_count, str(exc)
 
 
-def run_broad_discovery(user, max_companies: int = 40) -> dict[str, Any]:
+def run_broad_discovery(user, max_companies: int = 12) -> dict[str, Any]:
     """
-    Execute broad internet-wide job discovery across registered Company ATS boards,
-    Y Combinator / HN Who is Hiring, public no-key APIs, RSS feeds, and configured
-    India aggregator APIs (JSearch, SerpAPI Google Jobs, Adzuna India, Jooble, Careerjet)
-    which index Naukri, LinkedIn, Indeed, Internshala, Wellfound, Instahyre, YC, etc.
+    Execute fast, balanced internet-wide job discovery:
+    1. Public no-key job APIs FIRST (YC / HN Who is Hiring, Remotive, Arbeitnow,
+       Jobicy, Himalayas, RemoteOK, We Work Remotely RSS) so results are diverse
+       instead of stalled on one huge Greenhouse board.
+    2. Configured India multi-portal APIs (JSearch, SerpAPI, Adzuna, Jooble, Careerjet).
+    3. Balanced rotation across real scannable company ATS boards (Ashby, Lever,
+       SmartRecruiters, Workable, Greenhouse, JSON-LD).
     """
     ensure_job_sources()
     ensure_seed_companies()
@@ -1255,22 +1326,9 @@ def run_broad_discovery(user, max_companies: int = 40) -> dict[str, Any]:
     }
 
     with httpx.Client(headers=HTTP_HEADERS, follow_redirects=True) as client:
-        # 1. Company career & ATS connectors (filter to real scannable ATS boards first!)
-        companies = list(
-            Company.objects.exclude(connector_status="paused")
-            .filter(ats_platform__in=["greenhouse", "lever", "ashby", "smartrecruiters", "workable", "custom_jsonld"])
-            .order_by("last_checked_at")[:max_companies]
-        )
-        for company in companies:
-            created, total, err = sync_company_jobs(company, client=client)
-            report["companies_checked"] += 1
-            report["new_jobs"] += created
-            if err:
-                report["errors"].append(f"{company.name}: {err}")
-
-        # 2. Public APIs & RSS feeds (when enabled)
         enabled = set(JobSource.objects.filter(is_enabled=True).values_list("code", flat=True))
 
+        # 1. Public APIs & YC/HN feed FIRST (fast, diverse, zero API key)
         if "hn_who_is_hiring" in enabled:
             c, err = sync_hn_who_is_hiring_jobs(client)
             report["sources"]["hn_who_is_hiring"] = {"new_jobs": c, "error": err}
@@ -1306,12 +1364,7 @@ def run_broad_discovery(user, max_companies: int = 40) -> dict[str, Any]:
             report["sources"]["weworkremotely_rss"] = {"new_jobs": c, "error": err}
             report["new_jobs"] += c
 
-        if "themuse" in enabled:
-            c, err = sync_themuse_jobs(client)
-            report["sources"]["themuse"] = {"new_jobs": c, "error": err}
-            report["new_jobs"] += c
-
-        # 3. Authorized Multi-Portal India Aggregator APIs (pull Naukri, LinkedIn, Indeed,
+        # 2. Authorized Multi-Portal India Aggregator APIs (pull Naukri, LinkedIn, Indeed,
         #    Internshala, Wellfound, Instahyre, YC, Cutshort, Hirist, Foundit, Glassdoor!)
         if "jsearch" in enabled and settings.RAPIDAPI_JSEARCH_KEY:
             c, err = sync_jsearch_jobs(related_roles, location_hint, client)
@@ -1337,6 +1390,23 @@ def run_broad_discovery(user, max_companies: int = 40) -> dict[str, Any]:
             c, err = sync_careerjet_jobs(related_roles, location_hint, client)
             report["sources"]["careerjet"] = {"new_jobs": c, "error": err}
             report["new_jobs"] += c
+
+        # 3. Balanced rotation across real scannable ATS boards + Big Tech public career endpoints
+        per_ats = max(2, max_companies // 5)
+        selected_companies: list[Company] = []
+        for ats_name in ["amazon_jobs", "atlassian_careers", "ashby", "lever", "smartrecruiters", "workable", "greenhouse", "custom_jsonld"]:
+            batch = list(
+                Company.objects.filter(ats_platform=ats_name)
+                .exclude(connector_status__in=["paused", "error"])
+                .order_by("last_checked_at")[:per_ats]
+            )
+            selected_companies.extend(batch)
+        for company in selected_companies[:max_companies]:
+            created, total, err = sync_company_jobs(company, client=client)
+            report["companies_checked"] += 1
+            report["new_jobs"] += created
+            if err:
+                report["errors"].append(f"{company.name}: {err}")
 
     return report
 

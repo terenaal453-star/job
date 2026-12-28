@@ -52,7 +52,17 @@ def _retry_db(fn, retries: int = 5, delay: float = 0.25):
     raise last_exc
 
 
-def _finalize_automation_run(user, job, app, resume_path: str, skip_live_precheck: bool, auto_submit: bool, request=None):
+def _finalize_automation_run(
+    user,
+    job,
+    app,
+    resume_path: str,
+    skip_live_precheck: bool,
+    auto_submit: bool,
+    preview_only: bool = False,
+    browser_engine: str = "playwright",
+    request=None,
+):
     # Check if job posting is still active (skip HTTP precheck for local mock ATS test servers)
     if not skip_live_precheck and not _is_local_url(job.apply_url):
         update_live_state(str(app.id), step="precheck", action_message="Checking if job posting is still active...", current_url=job.apply_url, progress_pct=10)
@@ -69,14 +79,28 @@ def _finalize_automation_run(user, job, app, resume_path: str, skip_live_prechec
             _safe_refresh_excel(user)
             return app, 410
 
-    result = execute_application_automation(
-        user=user,
-        job=job,
-        application=app,
-        resume_path=resume_path,
-        supplied_answers=app.supplied_answers or {},
-        auto_submit=auto_submit,
-    )
+    if browser_engine == "selenium":
+        from apps.browser_automation.selenium_engine import execute_selenium_application
+
+        result = execute_selenium_application(
+            user=user,
+            job=job,
+            application=app,
+            resume_path=resume_path,
+            supplied_answers=app.supplied_answers or {},
+            auto_submit=auto_submit,
+            preview_only=preview_only,
+        )
+    else:
+        result = execute_application_automation(
+            user=user,
+            job=job,
+            application=app,
+            resume_path=resume_path,
+            supplied_answers=app.supplied_answers or {},
+            auto_submit=auto_submit,
+            preview_only=preview_only,
+        )
 
     def _persist():
         for entry in result.logs:
@@ -144,6 +168,16 @@ def _finalize_automation_run(user, job, app, resume_path: str, skip_live_prechec
                 related_application=app,
                 related_job=job,
             )
+        elif result.outcome == "ready_to_review":
+            app.status = "ready_to_review"
+            Notification.objects.create(
+                user=user,
+                notification_type="system",
+                title=f"Preview Ready: {job.title}",
+                message=f"AI filled {len(result.filled_answers)} field(s) for {job.company.name}. Review and click Final Submit.",
+                related_application=app,
+                related_job=job,
+            )
         elif result.outcome == "manual_handoff":
             app.status = "ready_to_apply"
             Notification.objects.create(
@@ -177,7 +211,7 @@ def _finalize_automation_run(user, job, app, resume_path: str, skip_live_prechec
         )
 
     _retry_db(_persist)
-    update_live_state(str(app.id), status=app.status, progress_pct=100 if app.status != "waiting_for_info" else 75)
+    update_live_state(str(app.id), status=app.status, progress_pct=100 if app.status not in {"waiting_for_info", "ready_to_review"} else 92)
     _safe_refresh_excel(user)
     return app, 200
 
@@ -190,13 +224,16 @@ def initiate_or_resume_application(
     extra_answers: dict[str, str] | None = None,
     skip_live_precheck: bool = False,
     async_mode: bool | None = None,
+    mode: str = "apply",
+    engine_override: str | None = None,
     request=None,
 ) -> tuple[Application, int]:
     """
     Core One-Click Application workflow orchestrator.
-    When async_mode=True (default for live HTTP requests outside pytest), returns
-    immediately with status='in_progress' while Playwright runs in a background thread
-    streaming live screenshots to /api/v1/applications/<id>/live/.
+    mode:
+      - 'preview': fills every known field, captures screenshot, stops BEFORE submit ('ready_to_review').
+      - 'submit': submits the application (final submit button).
+      - 'apply': respects user's auto_submit_when_confident policy.
     """
     if async_mode is None:
         async_mode = not getattr(settings, "TESTING", False)
@@ -274,10 +311,22 @@ def initiate_or_resume_application(
             return app_obj
 
     app = _retry_db(_upsert_app)
-    init_live_state(str(app.id), job.apply_url)
+    init_live_state(str(app.id), job.apply_url, owner_id=str(user.id))
 
     prefs = getattr(user, "preferences", None)
-    auto_submit = bool(prefs.auto_submit_when_confident) if prefs else True
+    if mode == "preview":
+        preview_only = True
+        auto_submit = False
+    elif mode == "submit":
+        preview_only = False
+        auto_submit = True
+    else:
+        auto_submit = bool(prefs.auto_submit_when_confident) if prefs else True
+        preview_only = not auto_submit
+
+    browser_engine = (engine_override or (getattr(prefs, "browser_engine", "playwright") if prefs else "playwright")).lower()
+    if browser_engine not in {"playwright", "selenium"}:
+        browser_engine = "playwright"
 
     if async_mode:
         app_id = app.id
@@ -291,9 +340,14 @@ def initiate_or_resume_application(
                 from apps.jobs.models import Job
 
                 u = get_user_model().objects.get(id=user_id)
+                if not u.is_active:
+                    return
                 j = Job.objects.select_related("company").get(id=job_id)
-                a = Application.objects.get(id=app_id)
-                _finalize_automation_run(u, j, a, resume_path, skip_live_precheck, auto_submit, request=None)
+                a = Application.objects.get(id=app_id, user=u)
+                _finalize_automation_run(
+                    u, j, a, resume_path, skip_live_precheck, auto_submit,
+                    preview_only=preview_only, browser_engine=browser_engine, request=None,
+                )
             except Exception as exc:
                 logger.exception("Async application worker crashed for %s: %s", app_id, exc)
                 update_live_state(str(app_id), step="error", action_message=str(exc)[:240], progress_pct=100, status="application_failed")
@@ -312,7 +366,38 @@ def initiate_or_resume_application(
         threading.Thread(target=_worker, daemon=True, name=f"jobpilot-apply-{app_id}").start()
         return app, 200
 
-    return _finalize_automation_run(user, job, app, resume_path, skip_live_precheck, auto_submit, request=request)
+    return _finalize_automation_run(
+        user, job, app, resume_path, skip_live_precheck, auto_submit,
+        preview_only=preview_only, browser_engine=browser_engine, request=request,
+    )
+
+
+def confirm_submit_application(
+    user,
+    application: Application,
+    edited_answers: dict[str, str] | None = None,
+    engine_override: str | None = None,
+    request=None,
+) -> tuple[Application, int]:
+    """Apply any user edits from the Preview modal and perform the final Submit."""
+    supplied = dict(application.supplied_answers or {})
+    if edited_answers:
+        for k, v in edited_answers.items():
+            if v is not None and str(v).strip() != "":
+                supplied[str(k)] = str(v)
+    application.supplied_answers = supplied
+    application.save(update_fields=["supplied_answers", "updated_at"])
+    return initiate_or_resume_application(
+        user=user,
+        job=application.job,
+        resume_id=str(application.resume_id) if application.resume_id else None,
+        resume_version_id=str(application.resume_version_id) if application.resume_version_id else None,
+        extra_answers=supplied,
+        skip_live_precheck=_is_local_url(application.job.apply_url),
+        mode="submit",
+        engine_override=engine_override,
+        request=request,
+    )
 
 
 def supply_answers_and_resume(

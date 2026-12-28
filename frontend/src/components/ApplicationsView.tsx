@@ -13,6 +13,7 @@ interface ApplicationsViewProps {
 
 const APP_STATUSES = [
   "ready_to_apply",
+  "ready_to_review",
   "in_progress",
   "waiting_for_info",
   "submitted",

@@ -4,6 +4,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.audit.services import log_audit
+from core.permissions import IsCompanyOwnerOrReadOnly
 from .models import Company
 from .serializers import CompanySerializer
 from .services import ensure_seed_companies, probe_company_careers
@@ -65,6 +66,7 @@ class CompanyListCreateView(generics.ListCreateAPIView):
 
 class CompanyDetailView(generics.RetrieveUpdateDestroyAPIView):
     serializer_class = CompanySerializer
+    permission_classes = [IsCompanyOwnerOrReadOnly]
     queryset = Company.objects.all()
 
 

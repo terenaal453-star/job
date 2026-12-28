@@ -10,6 +10,8 @@ class Company(models.Model):
         ("ashby", "Ashby"),
         ("smartrecruiters", "SmartRecruiters"),
         ("workable", "Workable"),
+        ("amazon_jobs", "Amazon Jobs Public API"),
+        ("atlassian_careers", "Atlassian Careers Public API"),
         ("custom_jsonld", "Custom Career Page (JSON-LD/HTML)"),
         ("unknown", "Unknown / Manual"),
     ]

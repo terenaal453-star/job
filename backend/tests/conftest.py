@@ -45,6 +45,7 @@ def user(db):
         email="aarav.deshmukh@example.com",
         password="StrongPassword!123",
         full_name="Aarav Deshmukh",
+        email_verified=True,
     )
 
 
@@ -55,6 +56,7 @@ def other_user(db):
         email="other@example.com",
         password="OtherPassword!123",
         full_name="Other User",
+        email_verified=True,
     )
 
 

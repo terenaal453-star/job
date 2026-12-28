@@ -24,10 +24,11 @@ def preview_image_path(app_id: str) -> Path:
     return _preview_dir() / f"{app_id}.jpg"
 
 
-def init_live_state(app_id: str, url: str = "") -> None:
+def init_live_state(app_id: str, url: str = "", owner_id: str = "") -> None:
     with _LOCK:
         _STATES[str(app_id)] = {
             "application_id": str(app_id),
+            "owner_id": str(owner_id),
             "status": "in_progress",
             "step": "initializing",
             "action_message": "Launching isolated Chromium browser...",
@@ -103,10 +104,23 @@ def update_live_state(
         state["updated_at"] = time.time()
 
 
-def get_live_state(app_id: str) -> dict[str, Any]:
+def get_live_state(app_id: str, owner_id: str | None = None) -> dict[str, Any]:
     key = str(app_id)
     with _LOCK:
-        data = dict(_STATES.get(key) or {})
+        raw = _STATES.get(key)
+        if raw and owner_id and raw.get("owner_id") and raw.get("owner_id") != str(owner_id):
+            return {
+                "application_id": key,
+                "status": "",
+                "step": "",
+                "action_message": "",
+                "current_url": "",
+                "progress_pct": 0,
+                "frame_data_uri": "",
+                "frame_seq": 0,
+                "events": [],
+            }
+        data = dict(raw or {})
     if not data:
         img_path = preview_image_path(key)
         frame_uri = ""

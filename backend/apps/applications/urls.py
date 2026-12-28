@@ -9,4 +9,5 @@ urlpatterns = [
     path("<uuid:pk>/", views.ApplicationDetailView.as_view(), name="application-detail"),
     path("<uuid:pk>/live/", views.ApplicationLiveStatusView.as_view(), name="application-live"),
     path("<uuid:pk>/submit-answers/", views.SubmitApplicationAnswersView.as_view(), name="application-submit-answers"),
+    path("<uuid:pk>/confirm-submit/", views.ConfirmSubmitApplicationView.as_view(), name="application-confirm-submit"),
 ]

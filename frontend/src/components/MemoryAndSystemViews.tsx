@@ -337,6 +337,53 @@ export function AutomationCenterView() {
   const [running, setRunning] = useState(false);
   const [loading, setLoading] = useState(true);
   const [msg, setMsg] = useState("");
+  const [selPortal, setSelPortal] = useState("linkedin");
+  const [selUrl, setSelUrl] = useState("https://www.linkedin.com/jobs/");
+  const [selBusy, setSelBusy] = useState(false);
+  const [selMsg, setSelMsg] = useState("");
+
+  const PORTAL_PRESETS: Record<string, string> = {
+    linkedin: "https://www.linkedin.com/jobs/",
+    naukri: "https://www.naukri.com/software-engineer-jobs",
+    wellfound: "https://wellfound.com/jobs",
+    indeed: "https://in.indeed.com/jobs?q=software+engineer",
+    internshala: "https://internshala.com/jobs/",
+    instahyre: "https://www.instahyre.com/search-jobs/",
+    ycombinator: "https://www.workatastartup.com/jobs",
+    company_careers: "",
+  };
+
+  async function openSeleniumLogin() {
+    setSelBusy(true);
+    setSelMsg("");
+    try {
+      const res = await apiRequest<{ message: string }>("/browser/selenium/open-login/", {
+        method: "POST",
+        body: JSON.stringify({ portal_code: selPortal, url: selUrl }),
+      });
+      setSelMsg(res.message);
+    } catch (err) {
+      setSelMsg(err instanceof Error ? err.message : "Could not launch login browser.");
+    } finally {
+      setSelBusy(false);
+    }
+  }
+
+  async function scanWithSelenium() {
+    setSelBusy(true);
+    setSelMsg("");
+    try {
+      const res = await apiRequest<{ message: string }>("/browser/selenium/scan-url/", {
+        method: "POST",
+        body: JSON.stringify({ portal_code: selPortal, url: selUrl }),
+      });
+      setSelMsg(res.message);
+    } catch (err) {
+      setSelMsg(err instanceof Error ? err.message : "Selenium scan failed.");
+    } finally {
+      setSelBusy(false);
+    }
+  }
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -409,6 +456,58 @@ export function AutomationCenterView() {
       </div>
 
       {msg && <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2 text-sm text-emerald-800">{msg}</div>}
+
+      {/* Selenium Authenticated Browser Session & Career-Page Scanner */}
+      <div className="card space-y-3 p-5">
+        <div>
+          <h2 className="text-sm font-semibold">Selenium Authenticated Session &amp; Career-Page Scanner</h2>
+          <p className="text-xs text-slate-500">
+            For login-protected Indian portals (LinkedIn, Naukri, Wellfound, Indeed, Internshala, Instahyre, YC) or JS-rendered company career pages:
+            open a local visible browser window to sign in manually (zero passwords stored), then scan visible listings directly into Discover Jobs.
+          </p>
+        </div>
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-4">
+          <select
+            className="input text-xs"
+            value={selPortal}
+            onChange={(e) => {
+              const code = e.target.value;
+              setSelPortal(code);
+              if (PORTAL_PRESETS[code]) setSelUrl(PORTAL_PRESETS[code]);
+            }}
+          >
+            <option value="linkedin">LinkedIn Jobs</option>
+            <option value="naukri">Naukri.com</option>
+            <option value="wellfound">Wellfound</option>
+            <option value="indeed">Indeed India</option>
+            <option value="internshala">Internshala</option>
+            <option value="instahyre">Instahyre</option>
+            <option value="ycombinator">Y Combinator (Work at a Startup)</option>
+            <option value="company_careers">Custom Company Career Page</option>
+          </select>
+          <input
+            className="input text-xs md:col-span-2"
+            type="url"
+            placeholder="https://company.com/careers or portal search URL"
+            value={selUrl}
+            onChange={(e) => setSelUrl(e.target.value)}
+          />
+          <div className="flex gap-2">
+            <button type="button" onClick={openSeleniumLogin} disabled={selBusy || !selUrl} className="btn-secondary flex-1 px-2 py-1.5 text-xs">
+              Open Login
+            </button>
+            <button type="button" onClick={scanWithSelenium} disabled={selBusy || !selUrl} className="btn-accent flex-1 px-2 py-1.5 text-xs">
+              {selBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              Scan Jobs
+            </button>
+          </div>
+        </div>
+        {selMsg && (
+          <div className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-800 dark:border-blue-900 dark:bg-blue-950/40 dark:text-blue-200">
+            {selMsg}
+          </div>
+        )}
+      </div>
 
       <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
         <div className="card p-5">
@@ -679,6 +778,19 @@ export function SettingsView({ onPreferencesSaved }: { onPreferencesSaved?: (p: 
             <option value="local">Local Deterministic + Embeddings (No key needed)</option>
             <option value="ollama">Local Ollama Server</option>
             <option value="openai">External OpenAI-Compatible API</option>
+          </select>
+        </div>
+        <div>
+          <label className="mb-1 block text-xs font-medium text-slate-500">Browser Automation Engine</label>
+          <select
+            className="input"
+            value={prefs.browser_engine || "playwright"}
+            onChange={(e) =>
+              setPrefs({ ...prefs, browser_engine: e.target.value as "playwright" | "selenium" })
+            }
+          >
+            <option value="playwright">Playwright Chromium (Default — fast &amp; reliable)</option>
+            <option value="selenium">Selenium WebDriver (Persistent user login profile)</option>
           </select>
         </div>
         <div className="md:col-span-2 flex flex-wrap gap-6 pt-1 text-sm">

@@ -11,6 +11,7 @@ import {
   Lock,
   Monitor,
   RotateCcw,
+  Send,
   ShieldAlert,
   X,
 } from "lucide-react";
@@ -33,6 +34,7 @@ interface LiveState {
 interface ApplyModalProps {
   job: Job;
   initialApplication?: ApplicationRecord | null;
+  mode?: "apply" | "preview" | "submit";
   onClose: () => void;
   onUpdated: (app: ApplicationRecord) => void;
 }
@@ -40,6 +42,7 @@ interface ApplyModalProps {
 export function ApplyModal({
   job,
   initialApplication = null,
+  mode = "apply",
   onClose,
   onUpdated,
 }: ApplyModalProps) {
@@ -50,6 +53,7 @@ export function ApplyModal({
   const [showBrowser, setShowBrowser] = useState(true);
   const [error, setError] = useState("");
   const [answers, setAnswers] = useState<Record<string, string>>({});
+  const [previewEdits, setPreviewEdits] = useState<Record<string, string>>({});
   const [saveFlags, setSaveFlags] = useState<Record<string, boolean>>({});
   const [copiedKey, setCopiedKey] = useState("");
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -70,6 +74,13 @@ export function ApplyModal({
     }
     setAnswers(initial);
     setSaveFlags(flags);
+    const edits: Record<string, string> = {};
+    for (const ans of record.answers || []) {
+      if (ans.field_type !== "file") {
+        edits[ans.field_key] = ans.answer_text;
+      }
+    }
+    setPreviewEdits(edits);
   }
 
   function startPolling(appId: string) {
@@ -96,14 +107,14 @@ export function ApplyModal({
     pollRef.current = setInterval(tick, 900);
   }
 
-  async function startApply() {
+  async function startApply(runMode: "apply" | "preview" | "submit" = mode) {
     setLoading(true);
     setError("");
     stopPolling();
     try {
       const res = await apiRequest<ApplicationRecord>("/applications/apply/", {
         method: "POST",
-        body: JSON.stringify({ job_id: job.id, async_mode: true }),
+        body: JSON.stringify({ job_id: job.id, async_mode: true, mode: runMode }),
       });
       setApp(res);
       initFormState(res);
@@ -131,6 +142,28 @@ export function ApplyModal({
       }
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function handleConfirmFinalSubmit() {
+    if (!app) return;
+    setSubmitting(true);
+    setError("");
+    try {
+      const res = await apiRequest<ApplicationRecord>(`/applications/${app.id}/confirm-submit/`, {
+        method: "POST",
+        body: JSON.stringify({ edited_answers: previewEdits }),
+      });
+      setApp(res);
+      initFormState(res);
+      onUpdated(res);
+      if (res.status === "in_progress") {
+        startPolling(res.id);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not submit application.");
+    } finally {
+      setSubmitting(false);
     }
   }
 
@@ -329,7 +362,7 @@ export function ApplyModal({
               <span>{error}</span>
             </div>
             {app?.status !== "submitted" && (
-              <button onClick={startApply} className="btn-secondary shrink-0 px-2.5 py-1 text-xs">
+              <button onClick={() => startApply(mode)} className="btn-secondary shrink-0 px-2.5 py-1 text-xs">
                 <RotateCcw className="h-3.5 w-3.5" /> Retry
               </button>
             )}
@@ -350,7 +383,7 @@ export function ApplyModal({
               </div>
               <div className="flex items-center gap-3">
                 {(app.status === "application_failed" || app.status === "submission_uncertain") && (
-                  <button onClick={startApply} className="btn-secondary px-2.5 py-1 text-xs">
+                  <button onClick={() => startApply(mode)} className="btn-secondary px-2.5 py-1 text-xs">
                     <RotateCcw className="h-3.5 w-3.5" /> Retry Apply
                   </button>
                 )}
@@ -364,6 +397,66 @@ export function ApplyModal({
                 </a>
               </div>
             </div>
+
+            {app.status === "ready_to_review" && (
+              <div className="space-y-3 rounded-xl border border-violet-200 bg-violet-50/70 p-4 dark:border-violet-900 dark:bg-violet-950/30">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-semibold text-violet-900 dark:text-violet-200">
+                      Preview: AI-Filled Application Data ({(app.answers || []).length} field{(app.answers || []).length === 1 ? "" : "s"})
+                    </h3>
+                    <p className="text-xs text-violet-700 dark:text-violet-300">
+                      Review or edit any value below, then click <strong>Final Submit Application</strong>. Nothing has been submitted yet.
+                    </p>
+                  </div>
+                </div>
+                <div className="max-h-60 space-y-2 overflow-y-auto pr-1">
+                  {(app.answers || []).map((ans) => (
+                    <div key={ans.id} className="rounded-lg border border-slate-200 bg-white p-2.5 text-xs dark:border-slate-700 dark:bg-slate-900">
+                      <div className="mb-1 flex items-center justify-between gap-2">
+                        <span className="font-medium text-slate-700 dark:text-slate-200">
+                          {ans.question_text || ans.field_key}
+                        </span>
+                        <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500 dark:bg-slate-800">
+                          {ans.source}
+                        </span>
+                      </div>
+                      {ans.field_type === "file" ? (
+                        <div className="font-mono text-emerald-700 dark:text-emerald-400">
+                          Attached: {ans.answer_text}
+                        </div>
+                      ) : (
+                        <input
+                          className="input py-1 text-xs"
+                          value={previewEdits[ans.field_key] ?? ans.answer_text}
+                          onChange={(e) =>
+                            setPreviewEdits({ ...previewEdits, [ans.field_key]: e.target.value })
+                          }
+                        />
+                      )}
+                    </div>
+                  ))}
+                </div>
+                <div className="flex flex-wrap justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => startApply("preview")}
+                    className="btn-secondary text-xs"
+                  >
+                    Re-run Preview
+                  </button>
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={handleConfirmFinalSubmit}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-emerald-700 disabled:opacity-50"
+                  >
+                    {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
+                    Final Submit Application
+                  </button>
+                </div>
+              </div>
+            )}
 
             {app.status === "submitted" && (
               <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-emerald-900 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-200">

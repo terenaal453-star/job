@@ -8,7 +8,7 @@ from apps.jobs.models import Job
 from .excel import generate_application_workbook
 from .models import Application
 from .serializers import ApplicationSerializer
-from .services import initiate_or_resume_application, supply_answers_and_resume
+from .services import confirm_submit_application, initiate_or_resume_application, supply_answers_and_resume
 
 
 class ApplicationListView(generics.ListAPIView):
@@ -50,7 +50,7 @@ class ApplicationLiveStatusView(APIView):
             pk=pk,
             user=request.user,
         )
-        live = get_live_state(str(app.id))
+        live = get_live_state(str(app.id), owner_id=str(request.user.id))
         return Response(
             {
                 "live": live,
@@ -69,6 +69,9 @@ class ApplyToJobView(APIView):
         job = get_object_or_404(Job, pk=job_id)
         async_param = request.data.get("async_mode")
         async_mode = None if async_param is None else str(async_param).lower() != "false"
+        mode = str(request.data.get("mode") or "apply").lower()
+        if mode not in {"apply", "preview", "submit"}:
+            mode = "apply"
         app, code = initiate_or_resume_application(
             user=request.user,
             job=job,
@@ -77,6 +80,24 @@ class ApplyToJobView(APIView):
             extra_answers=request.data.get("extra_answers"),
             skip_live_precheck=bool(request.data.get("skip_live_precheck", False)),
             async_mode=async_mode,
+            mode=mode,
+            engine_override=request.data.get("browser_engine"),
+            request=request,
+        )
+        return Response(ApplicationSerializer(app).data, status=code)
+
+
+class ConfirmSubmitApplicationView(APIView):
+    throttle_scope = "apply"
+
+    def post(self, request, pk):
+        app = get_object_or_404(Application, pk=pk, user=request.user)
+        edited = request.data.get("edited_answers")
+        app, code = confirm_submit_application(
+            user=request.user,
+            application=app,
+            edited_answers=edited if isinstance(edited, dict) else None,
+            engine_override=request.data.get("browser_engine"),
             request=request,
         )
         return Response(ApplicationSerializer(app).data, status=code)
@@ -102,12 +123,14 @@ class SubmitApplicationAnswersView(APIView):
 class ExcelWorkbookDownloadView(APIView):
     def get(self, request):
         wb_path = generate_application_workbook(request.user)
-        return FileResponse(
+        resp = FileResponse(
             open(wb_path, "rb"),
             as_attachment=True,
             filename="jobpilot_application_tracker.xlsx",
             content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
+        resp["X-Content-Type-Options"] = "nosniff"
+        return resp
 
 
 class ExcelWorkbookRefreshView(APIView):

@@ -62,6 +62,7 @@ class ApplicationSerializer(serializers.ModelSerializer):
         )
         read_only_fields = (
             "id",
+            "job",
             "adapter_used",
             "match_score",
             "started_at",

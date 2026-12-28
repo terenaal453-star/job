@@ -302,7 +302,9 @@ class ImportJobUrlView(APIView):
             return Response({"detail": "Please provide a valid http:// or https:// job URL."}, status=status.HTTP_400_BAD_REQUEST)
 
         parsed = urlparse(url)
-        host = parsed.netloc.lower()
+        host = (parsed.hostname or "").lower()
+        if not host or host in {"169.254.169.254", "metadata.google.internal", "metadata.internal"}:
+            return Response({"detail": "This URL host is not permitted."}, status=status.HTTP_400_BAD_REQUEST)
         title = (request.data.get("title") or "").strip()
         company_name = (request.data.get("company") or "").strip()
         location = (request.data.get("location") or "").strip()

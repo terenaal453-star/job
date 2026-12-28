@@ -200,3 +200,61 @@ def test_captcha_detection_and_uncertain_submission(live_server, api_client, sam
     )
     assert unc_resp.status_code == 200
     assert unc_resp.data["status"] == "submission_uncertain"
+
+
+@pytest.mark.django_db(transaction=True)
+def test_preview_then_final_submit_and_selenium_import(live_server, api_client, user, sample_txt_resume):
+    # Verify Selenium engine imports cleanly and detects browser binary
+    import selenium
+    from apps.browser_automation import selenium_engine
+    assert selenium.__version__
+    assert selenium_engine._find_chrome_binary() is not None
+
+    api_client.post(
+        "/api/v1/resumes/upload/",
+        {"file": sample_txt_resume, "trigger_discovery": "false"},
+        format="multipart",
+    )
+    comp = Company.objects.create(name="PreviewCo", slug="previewco")
+    job, _ = save_normalized_job(
+        {
+            "source_code": "company_careers",
+            "external_id": "prev-1",
+            "title": "Software Engineer Preview Test",
+            "location": "Pune, Maharashtra",
+            "description": "Python fresher role",
+            "apply_url": f"{live_server.url}/mock-ats/preview-1/",
+            "ats_platform": "generic_playwright",
+        },
+        comp,
+        None,
+    )
+    MOCK_SUBMISSIONS.clear()
+    # Pre-seed memory so step 2 has all answers and reaches the Submit gate
+    from apps.candidate_memory.services import save_candidate_memory_answer
+    save_candidate_memory_answer(user, "What is your expected salary?", "9 LPA", confirmed=True, reuse_permission="always")
+    save_candidate_memory_answer(user, "Preferred work mode", "Hybrid", confirmed=True, reuse_permission="always")
+    save_candidate_memory_answer(user, "Willing to relocate?", "Yes", confirmed=True, reuse_permission="always")
+    save_candidate_memory_answer(user, "I confirm all information provided is accurate", "Yes", confirmed=True, reuse_permission="always")
+
+    # 1. Preview fills form & STOPS before Submit
+    prev = api_client.post(
+        "/api/v1/applications/apply/",
+        {"job_id": str(job.id), "skip_live_precheck": True, "mode": "preview"},
+        format="json",
+    )
+    assert prev.status_code == 200
+    assert prev.data["status"] == "ready_to_review"
+    assert len(prev.data["answers"]) >= 4
+    assert len(MOCK_SUBMISSIONS) == 0  # MUST NOT have submitted yet!
+
+    # 2. Final Submit with edited salary submits cleanly and verifies confirmation
+    final = api_client.post(
+        f"/api/v1/applications/{prev.data['id']}/confirm-submit/",
+        {"edited_answers": {"expected_salary": "10 LPA"}},
+        format="json",
+    )
+    assert final.status_code == 200
+    assert final.data["status"] == "submitted"
+    assert len(MOCK_SUBMISSIONS) == 1
+    assert MOCK_SUBMISSIONS[0]["expected_salary"] == "10 LPA"

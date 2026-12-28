@@ -88,6 +88,7 @@ MIDDLEWARE = [
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
+    "core.middleware.SecurityHeadersMiddleware",
 ]
 
 ROOT_URLCONF = "config.urls"
@@ -141,9 +142,17 @@ ENABLE_PGVECTOR = _env_bool("ENABLE_PGVECTOR", True) and DB_IS_POSTGRES
 
 AUTH_USER_MODEL = "accounts.User"
 
+PASSWORD_HASHERS = [
+    "core.hashers.FastTestArgon2PasswordHasher" if TESTING else "core.hashers.JobPilotArgon2PasswordHasher",
+    "django.contrib.auth.hashers.Argon2PasswordHasher",
+    "django.contrib.auth.hashers.PBKDF2PasswordHasher",
+    "django.contrib.auth.hashers.PBKDF2SHA1PasswordHasher",
+    "django.contrib.auth.hashers.ScryptPasswordHasher",
+]
+
 AUTH_PASSWORD_VALIDATORS = [
     {"NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator"},
-    {"NAME": "django.contrib.auth.password_validation.MinimumLengthValidator", "OPTIONS": {"min_length": 8}},
+    {"NAME": "django.contrib.auth.password_validation.MinimumLengthValidator", "OPTIONS": {"min_length": 10}},
     {"NAME": "django.contrib.auth.password_validation.CommonPasswordValidator"},
     {"NAME": "django.contrib.auth.password_validation.NumericPasswordValidator"},
 ]
@@ -189,8 +198,44 @@ CSRF_TRUSTED_ORIGINS = _env_list(
 )
 SESSION_COOKIE_HTTPONLY = True
 SESSION_COOKIE_SAMESITE = "Lax"
+SESSION_COOKIE_NAME = "jobpilot_sessionid"
+SESSION_COOKIE_AGE = 60 * 60 * 24 * 14  # 14 days max (Remember Me); non-Remember Me expires in 12h / browser close
+SESSION_EXPIRE_AT_BROWSER_CLOSE = True
+SHORT_SESSION_AGE_SECONDS = 60 * 60 * 12
+REMEMBER_ME_AGE_SECONDS = 60 * 60 * 24 * 14
 CSRF_COOKIE_SAMESITE = "Lax"
 CSRF_COOKIE_HTTPONLY = False
+X_FRAME_OPTIONS = "DENY"
+SECURE_CONTENT_TYPE_NOSNIFF = True
+SECURE_REFERRER_POLICY = "strict-origin-when-cross-origin"
+
+if not DEBUG and not TESTING:
+    SESSION_COOKIE_SECURE = _env_bool("SESSION_COOKIE_SECURE", True)
+    CSRF_COOKIE_SECURE = _env_bool("CSRF_COOKIE_SECURE", True)
+    SECURE_SSL_REDIRECT = _env_bool("SECURE_SSL_REDIRECT", True)
+    SECURE_HSTS_SECONDS = int(os.getenv("SECURE_HSTS_SECONDS", "31536000"))
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = _env_bool("SECURE_HSTS_INCLUDE_SUBDOMAINS", True)
+    SECURE_HSTS_PRELOAD = _env_bool("SECURE_HSTS_PRELOAD", True)
+    SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+
+# Frontend URL & Email Delivery (for email verification, password reset & security alerts)
+FRONTEND_BASE_URL = os.getenv("FRONTEND_BASE_URL", "http://localhost:3000").strip()
+DEFAULT_FROM_EMAIL = os.getenv("DEFAULT_FROM_EMAIL", "noreply@jobpilot.local").strip()
+EMAIL_HOST = os.getenv("EMAIL_HOST", "").strip()
+EMAIL_PORT = int(os.getenv("EMAIL_PORT", "587"))
+EMAIL_USE_TLS = _env_bool("EMAIL_USE_TLS", True)
+EMAIL_HOST_USER = os.getenv("EMAIL_HOST_USER", "").strip()
+EMAIL_HOST_PASSWORD = os.getenv("EMAIL_HOST_PASSWORD", "").strip()
+EMAIL_FILE_PATH = str(LOG_DIR / "emails")
+Path(EMAIL_FILE_PATH).mkdir(parents=True, exist_ok=True)
+if os.getenv("EMAIL_BACKEND", "").strip():
+    EMAIL_BACKEND = os.getenv("EMAIL_BACKEND").strip()
+elif EMAIL_HOST:
+    EMAIL_BACKEND = "django.core.mail.backends.smtp.EmailBackend"
+elif TESTING:
+    EMAIL_BACKEND = "django.core.mail.backends.locmem.EmailBackend"
+else:
+    EMAIL_BACKEND = "django.core.mail.backends.filebased.EmailBackend"
 
 # File Upload Limits
 MAX_RESUME_UPLOAD_MB = int(os.getenv("MAX_RESUME_UPLOAD_MB", "10"))
@@ -198,14 +243,16 @@ MAX_RESUME_UPLOAD_BYTES = MAX_RESUME_UPLOAD_MB * 1024 * 1024
 DATA_UPLOAD_MAX_MEMORY_SIZE = MAX_RESUME_UPLOAD_BYTES + (2 * 1024 * 1024)
 FILE_UPLOAD_MAX_MEMORY_SIZE = MAX_RESUME_UPLOAD_BYTES
 
-# Direct local access mode (set AUTH_REQUIRED=True in .env to re-enable Sign In / Sign Up)
-AUTH_REQUIRED = _env_bool("AUTH_REQUIRED", TESTING)
+# Authentication is REQUIRED by default.
+# LocalDefaultUserAuthentication is ONLY permitted when DEBUG=True and AUTH_REQUIRED=False explicitly.
+AUTH_REQUIRED = _env_bool("AUTH_REQUIRED", True)
+if not DEBUG and not TESTING:
+    AUTH_REQUIRED = True
 
 _AUTH_CLASSES = [
     "rest_framework.authentication.SessionAuthentication",
-    "rest_framework.authentication.TokenAuthentication",
 ]
-if not AUTH_REQUIRED:
+if DEBUG and not AUTH_REQUIRED:
     _AUTH_CLASSES.append("core.authentication.LocalDefaultUserAuthentication")
 
 # DRF
@@ -230,6 +277,11 @@ REST_FRAMEWORK = {
         "anon": "60/minute",
         "user": "600/minute",
         "auth": "20/minute",
+        "login": "10/minute",
+        "register": "10/hour",
+        "password_reset": "5/hour",
+        "verify_email": "10/hour",
+        "mfa": "10/minute",
         "apply": "30/minute",
         "upload": "20/minute",
     },

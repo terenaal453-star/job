@@ -8,6 +8,8 @@ class Application(models.Model):
         ("discovered", "Discovered"),
         ("shortlisted", "Shortlisted"),
         ("ready_to_apply", "Ready to Apply"),
+        ("ready_to_review", "Ready to Review (Preview Filled)"),
+        ("login_required", "Login Required"),
         ("in_progress", "Application in Progress"),
         ("waiting_for_info", "Waiting for Candidate Information"),
         ("submitted", "Submitted"),

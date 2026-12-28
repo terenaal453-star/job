@@ -9,7 +9,8 @@ from .services import dispatch_user_discovery, ensure_default_tasks
 class NotificationSerializer(serializers.ModelSerializer):
     class Meta:
         model = Notification
-        fields = "__all__"
+        exclude = ("user",)
+        read_only_fields = ("id", "created_at")
 
 
 class AutomationTaskSerializer(serializers.ModelSerializer):
@@ -22,7 +23,8 @@ class AutomationTaskSerializer(serializers.ModelSerializer):
 class AutomationRunSerializer(serializers.ModelSerializer):
     class Meta:
         model = AutomationRun
-        fields = "__all__"
+        exclude = ("user",)
+        read_only_fields = ("id", "task", "trigger", "status", "new_jobs_found", "matches_updated", "sources_checked", "error_summary", "started_at", "finished_at")
 
 
 class NotificationListView(generics.ListAPIView):

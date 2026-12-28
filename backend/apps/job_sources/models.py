@@ -1,4 +1,5 @@
 import uuid
+from django.conf import settings
 from django.db import models
 
 
@@ -20,6 +21,14 @@ class JobSource(models.Model):
     ]
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    owner = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="custom_job_sources",
+        help_text="Null for built-in global sources; set to the owning user for custom portals.",
+    )
     code = models.SlugField(max_length=64, unique=True)
     name = models.CharField(max_length=160)
     category = models.CharField(max_length=32, choices=CATEGORY_CHOICES)

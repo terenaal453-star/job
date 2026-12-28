@@ -297,6 +297,7 @@ def _run_playwright_flow(
     resume_path: str,
     supplied_answers: dict[str, str],
     auto_submit: bool,
+    preview_only: bool = False,
 ) -> AutomationResult:
     adapter = select_adapter(job)
     app_id = str(application.id)
@@ -665,17 +666,19 @@ def _run_playwright_flow(
                         logs=logs,
                     ))
 
-                if not auto_submit:
-                    add_log("paused_policy", "Auto-submit disabled by user preference; waiting for confirmation.")
-                    _capture(page, "paused_policy", "Filled form — waiting for your review before submit.", 95, status_override="ready_to_apply")
+                if preview_only or not auto_submit:
+                    msg = f"Preview ready ({len(filled_answers)} fields filled) — review and click Final Submit."
+                    add_log("preview_ready", msg)
+                    _capture(page, "ready_to_review", msg, 92, status_override="ready_to_review")
                     handoff = handoff_snapshot
                     browser.close()
                     return _finalize(AutomationResult(
-                        outcome="manual_handoff",
+                        outcome="ready_to_review",
                         adapter_code=adapter.code,
-                        pause_reason="auto_submit_disabled",
+                        pause_reason="preview_awaiting_final_submit",
                         filled_answers=filled_answers,
                         handoff_payload=handoff,
+                        workflow_state={"url": page.url, "engine": "playwright", "preview_ready": True},
                         logs=logs,
                     ))
 
@@ -740,6 +743,7 @@ def execute_application_automation(
     resume_path: str,
     supplied_answers: dict[str, str],
     auto_submit: bool = True,
+    preview_only: bool = False,
 ) -> AutomationResult:
     """
     Thread-safe wrapper around Playwright Sync API so it executes cleanly whether called
@@ -761,7 +765,8 @@ def execute_application_automation(
                 resume_path,
                 supplied_answers,
                 auto_submit,
+                preview_only,
             )
             return fut.result()
 
-    return _run_playwright_flow(user, job, application, resume_path, supplied_answers, auto_submit)
+    return _run_playwright_flow(user, job, application, resume_path, supplied_answers, auto_submit, preview_only)

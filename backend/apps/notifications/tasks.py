@@ -11,10 +11,12 @@ User = get_user_model()
 
 @shared_task(bind=True, max_retries=2, default_retry_delay=60)
 def run_discovery_for_user_task(self, user_id: str, trigger: str = "scheduled"):
-    user = User.objects.filter(id=user_id).first()
+    user = User.objects.filter(id=user_id, is_active=True).first()
     if not user:
-        return {"error": "user_not_found"}
+        return {"error": "user_not_found_or_inactive"}
     task = AutomationTask.objects.filter(user=user, task_type="job_discovery").first()
+    if task and task.user_id != user.id:
+        return {"error": "ownership_mismatch"}
     run = execute_discovery_run(user, task=task, trigger=trigger)
     return {"run_id": str(run.id), "status": run.status, "new_jobs": run.new_jobs_found}
 

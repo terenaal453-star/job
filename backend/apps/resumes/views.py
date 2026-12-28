@@ -1,4 +1,6 @@
+import os
 from pathlib import Path
+from django.conf import settings
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.http import FileResponse
 from django.shortcuts import get_object_or_404
@@ -136,13 +138,19 @@ class ResumeReparseView(APIView):
 class ResumeDownloadView(APIView):
     def get(self, request, pk):
         resume = get_object_or_404(Resume, pk=pk, user=request.user)
-        if not resume.file or not Path(resume.file.path).exists():
+        if not resume.file:
             return Response({"detail": "Resume file missing."}, status=status.HTTP_404_NOT_FOUND)
-        return FileResponse(
-            open(resume.file.path, "rb"),
+        media_root = Path(settings.MEDIA_ROOT).resolve()
+        file_path = Path(resume.file.path).resolve()
+        if not file_path.is_relative_to(media_root) or not file_path.exists():
+            return Response({"detail": "Resume file missing."}, status=status.HTTP_404_NOT_FOUND)
+        resp = FileResponse(
+            open(file_path, "rb"),
             as_attachment=True,
-            filename=resume.original_filename,
+            filename=os.path.basename(resume.original_filename) or "resume",
         )
+        resp["X-Content-Type-Options"] = "nosniff"
+        return resp
 
 
 class TailorResumeView(APIView):
@@ -170,10 +178,16 @@ class TailorResumeView(APIView):
 class ResumeVersionDownloadView(APIView):
     def get(self, request, pk):
         rv = get_object_or_404(ResumeVersion, pk=pk, user=request.user)
-        if not rv.file or not Path(rv.file.path).exists():
+        if not rv.file:
             return Response({"detail": "Resume version file missing."}, status=status.HTTP_404_NOT_FOUND)
-        return FileResponse(
-            open(rv.file.path, "rb"),
+        media_root = Path(settings.MEDIA_ROOT).resolve()
+        file_path = Path(rv.file.path).resolve()
+        if not file_path.is_relative_to(media_root) or not file_path.exists():
+            return Response({"detail": "Resume version file missing."}, status=status.HTTP_404_NOT_FOUND)
+        resp = FileResponse(
+            open(file_path, "rb"),
             as_attachment=True,
-            filename=Path(rv.file.name).name,
+            filename=os.path.basename(rv.file.name) or "resume_version",
         )
+        resp["X-Content-Type-Options"] = "nosniff"
+        return resp

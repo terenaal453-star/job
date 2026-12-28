@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronUp,
   ExternalLink,
+  Eye,
   EyeOff,
   Globe,
   Link2,
@@ -13,6 +14,7 @@ import {
   MapPin,
   RefreshCw,
   Search,
+  Send,
   Sparkles,
   Star,
   Zap,
@@ -23,7 +25,7 @@ import { StatusBadge } from "./StatusBadge";
 
 interface JobsViewProps {
   recommendedOnly?: boolean;
-  onApply: (job: Job) => void;
+  onApply: (job: Job, mode?: "apply" | "preview" | "submit") => void;
   refreshSignal?: number;
 }
 
@@ -47,6 +49,65 @@ export function JobsView({ recommendedOnly = false, onApply, refreshSignal = 0 }
   const [importUrl, setImportUrl] = useState("");
   const [importing, setImporting] = useState(false);
   const [aggregators, setAggregators] = useState<Array<{ code: string; name: string; automation_status: string; official_docs_url: string }>>([]);
+  const [selPortals, setSelPortals] = useState<Array<{ id?: string; code: string; name: string; default_url: string; has_profile: boolean; requires_login?: boolean; is_custom?: boolean }>>([]);
+  const [resumeQueryInfo, setResumeQueryInfo] = useState<{ query: string; location: string }>({ query: "", location: "" });
+  const [selBusyCode, setSelBusyCode] = useState("");
+  const [selCustomUrl, setSelCustomUrl] = useState("");
+  const [newPortalName, setNewPortalName] = useState("");
+  const [newPortalUrl, setNewPortalUrl] = useState("");
+  const [newPortalLogin, setNewPortalLogin] = useState(true);
+  const [addingPortal, setAddingPortal] = useState(false);
+
+  const loadSeleniumStatus = useCallback(async () => {
+    try {
+      const st = await apiRequest<{
+        resume_query?: string;
+        resume_location?: string;
+        portals: Array<{ id?: string; code: string; name: string; default_url: string; has_profile: boolean; requires_login?: boolean; is_custom?: boolean }>;
+      }>("/browser/selenium/status/");
+      setSelPortals(st.portals || []);
+      if (st.resume_query) {
+        setResumeQueryInfo({ query: st.resume_query, location: st.resume_location || "" });
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  async function handleAddCustomPortal(e: React.FormEvent) {
+    e.preventDefault();
+    if (!newPortalName.trim() || !newPortalUrl.trim()) return;
+    setAddingPortal(true);
+    setMessage("");
+    try {
+      const saved = await apiRequest<{ name: string; code: string }>("/sources/custom-portal/", {
+        method: "POST",
+        body: JSON.stringify({
+          name: newPortalName.trim(),
+          url: newPortalUrl.trim(),
+          requires_login: newPortalLogin,
+        }),
+      });
+      setMessage(`Saved "${saved.name}" permanently. Click Login (if needed) and Scan anytime to pull jobs from it.`);
+      setNewPortalName("");
+      setNewPortalUrl("");
+      await loadSeleniumStatus();
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : "Could not save custom portal.");
+    } finally {
+      setAddingPortal(false);
+    }
+  }
+
+  async function handleDeleteCustomPortal(id: string, name: string) {
+    try {
+      await apiRequest(`/sources/custom-portal/${id}/`, { method: "DELETE" });
+      setMessage(`Removed custom portal "${name}".`);
+      await loadSeleniumStatus();
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : "Could not remove portal.");
+    }
+  }
 
   useEffect(() => {
     apiRequest<PaginatedResponse<{ code: string; name: string; category: string; automation_status: string; official_docs_url: string }>>("/sources/?page_size=100")
@@ -55,7 +116,50 @@ export function JobsView({ recommendedOnly = false, onApply, refreshSignal = 0 }
         setAggregators(list);
       })
       .catch(() => {});
-  }, []);
+    loadSeleniumStatus();
+  }, [loadSeleniumStatus]);
+
+  async function handleSelLogin(portal: { code: string; name: string; default_url: string }) {
+    setSelBusyCode(`login:${portal.code}`);
+    setMessage("");
+    try {
+      const res = await apiRequest<{ message: string }>("/browser/selenium/open-login/", {
+        method: "POST",
+        body: JSON.stringify({ portal_code: portal.code, url: portal.default_url }),
+      });
+      setMessage(`${portal.name}: ${res.message}`);
+      await loadSeleniumStatus();
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : `Could not open login browser for ${portal.name}.`);
+    } finally {
+      setSelBusyCode("");
+    }
+  }
+
+  async function handleSelScan(code: string, name: string, url: string) {
+    if (!url.trim()) return;
+    setSelBusyCode(`scan:${code}`);
+    setMessage("");
+    try {
+      const res = await apiRequest<{ new_jobs: number; found: number; blocked: boolean; message: string }>(
+        "/browser/selenium/scan-url/",
+        {
+          method: "POST",
+          body: JSON.stringify({ portal_code: code, url: url.trim() }),
+        }
+      );
+      setMessage(`${name} (Selenium): ${res.message}`);
+      if (!res.blocked && res.found > 0) {
+        setPage(1);
+        await loadJobs();
+      }
+      await loadSeleniumStatus();
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : `Selenium scan failed for ${name}.`);
+    } finally {
+      setSelBusyCode("");
+    }
+  }
 
   async function handleImportUrl(e: React.FormEvent) {
     e.preventDefault();
@@ -332,9 +436,123 @@ export function JobsView({ recommendedOnly = false, onApply, refreshSignal = 0 }
           </div>
         )}
         <p className="text-[11px] text-slate-500">
-          Direct unauthenticated scraping of Naukri/LinkedIn/Indeed/Internshala/Wellfound/Instahyre is blocked by their Terms &amp; anti-bot/OTP checks.
-          Add any free API key above to <code>.env</code> and click <strong>Discover Jobs Now</strong> to pull their listings straight into this unified feed with portal tags.
+          For login-protected Indian portals, click <strong>Login</strong> once to sign in inside your own local browser profile, then click <strong>Scan</strong> to pull real listings straight into this unified feed (or add a free aggregator API key above to <code>.env</code>).
         </p>
+
+        {/* Selenium Authenticated Portal & Company Career Scanner */}
+        {selPortals.length > 0 && (
+          <div className="space-y-2 border-t border-slate-100 pt-3 dark:border-slate-800">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                Selenium Portal &amp; Career Scanner
+                {resumeQueryInfo.query && (
+                  <span className="ml-2 font-normal text-slate-500">
+                    (Resume query: <code>{resumeQueryInfo.query}</code> · {resumeQueryInfo.location || "India"})
+                  </span>
+                )}
+              </span>
+              <div className="flex w-full max-w-md items-center gap-2">
+                <input
+                  className="input py-1 text-xs"
+                  type="url"
+                  placeholder="Any company careers URL (JS/SPA)..."
+                  value={selCustomUrl}
+                  onChange={(e) => setSelCustomUrl(e.target.value)}
+                />
+                <button
+                  type="button"
+                  disabled={!selCustomUrl.trim() || selBusyCode === "scan:company_careers"}
+                  onClick={() => handleSelScan("company_careers", "Company Careers", selCustomUrl)}
+                  className="btn-secondary shrink-0 px-2.5 py-1 text-xs"
+                >
+                  {selBusyCode === "scan:company_careers" && <Loader2 className="h-3 w-3 animate-spin" />}
+                  Scan URL
+                </button>
+              </div>
+            </div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+              {selPortals.map((p) => (
+                <div
+                  key={p.code}
+                  className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50/70 px-2.5 py-2 text-xs dark:border-slate-700 dark:bg-slate-800/40"
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1 truncate font-medium">
+                      <span className="truncate">{p.name}</span>
+                      {p.is_custom && p.id && (
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteCustomPortal(p.id!, p.name)}
+                          className="text-[10px] text-slate-400 hover:text-rose-600"
+                          title="Remove remembered portal"
+                        >
+                          ×
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1 text-[10px] text-slate-500">
+                      <span className={`h-1.5 w-1.5 rounded-full ${p.has_profile ? "bg-emerald-500" : "bg-amber-400"}`} />
+                      {p.has_profile ? "Profile saved" : p.requires_login === false ? "Public" : "Sign in first"}
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={Boolean(selBusyCode)}
+                      onClick={() => handleSelLogin(p)}
+                      className="rounded border border-slate-200 bg-white px-2 py-1 text-[10px] font-medium hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:bg-slate-900"
+                    >
+                      Login
+                    </button>
+                    <button
+                      type="button"
+                      disabled={Boolean(selBusyCode)}
+                      onClick={() => handleSelScan(p.code, p.name, p.default_url)}
+                      className="rounded bg-blue-600 px-2 py-1 text-[10px] font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+                    >
+                      {selBusyCode === `scan:${p.code}` ? "..." : "Scan"}
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* Add & Remember ANY Custom Portal / Website (e.g. Cutshort, niche boards, company portals) */}
+            <form onSubmit={handleAddCustomPortal} className="mt-2 grid grid-cols-1 gap-2 rounded-lg border border-dashed border-slate-300 bg-slate-50/40 p-2.5 md:grid-cols-12 dark:border-slate-700 dark:bg-slate-900/40">
+              <input
+                className="input py-1 text-xs md:col-span-3"
+                placeholder="Add portal name (e.g. Cutshort)"
+                value={newPortalName}
+                onChange={(e) => setNewPortalName(e.target.value)}
+                required
+              />
+              <input
+                className="input py-1 text-xs md:col-span-5"
+                type="url"
+                placeholder="https://cutshort.io/jobs or any career website"
+                value={newPortalUrl}
+                onChange={(e) => setNewPortalUrl(e.target.value)}
+                required
+              />
+              <label className="flex items-center gap-1.5 text-[11px] text-slate-600 md:col-span-2 dark:text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={newPortalLogin}
+                  onChange={(e) => setNewPortalLogin(e.target.checked)}
+                />
+                Needs login
+              </label>
+              <button
+                type="submit"
+                disabled={addingPortal}
+                className="btn-primary py-1 text-xs md:col-span-2"
+              >
+                {addingPortal && <Loader2 className="h-3 w-3 animate-spin" />}
+                + Save Portal
+              </button>
+            </form>
+          </div>
+        )}
       </div>
 
       {/* Job Cards */}
@@ -416,20 +634,43 @@ export function JobsView({ recommendedOnly = false, onApply, refreshSignal = 0 }
                     )}
                   </div>
 
-                  {/* Action Column */}
+                  {/* Action Column: Apply + Preview + Final Submit */}
                   <div className="flex shrink-0 flex-row flex-wrap items-center gap-2 md:flex-col md:items-end">
-                    <button
-                      onClick={() => onApply(job)}
-                      disabled={job.application_status === "submitted"}
-                      className="btn-accent min-w-[120px]"
-                    >
-                      <Zap className="h-4 w-4" />
-                      {job.application_status === "submitted"
-                        ? "Applied"
-                        : job.application_status === "waiting_for_info"
-                          ? "Resume Apply"
-                          : "Apply"}
-                    </button>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        onClick={() => onApply(job, "apply")}
+                        disabled={job.application_status === "submitted"}
+                        className="btn-accent px-3 py-1.5 text-xs"
+                        title="Auto-fill with live browser window"
+                      >
+                        <Zap className="h-3.5 w-3.5" />
+                        {job.application_status === "submitted"
+                          ? "Applied"
+                          : job.application_status === "waiting_for_info"
+                            ? "Resume"
+                            : "Apply"}
+                      </button>
+
+                      <button
+                        onClick={() => onApply(job, "preview")}
+                        disabled={job.application_status === "submitted"}
+                        className="btn-secondary px-2.5 py-1.5 text-xs"
+                        title="Fill form & preview every field before submitting"
+                      >
+                        <Eye className="h-3.5 w-3.5" />
+                        Preview
+                      </button>
+
+                      <button
+                        onClick={() => onApply(job, "submit")}
+                        disabled={job.application_status === "submitted"}
+                        className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-xs font-medium text-white transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
+                        title="Finally submit the application"
+                      >
+                        <Send className="h-3.5 w-3.5" />
+                        Submit
+                      </button>
+                    </div>
 
                     <div className="flex items-center gap-1">
                       <button
