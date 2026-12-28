@@ -20,7 +20,6 @@ function SignInForm() {
   const [rememberMe, setRememberMe] = useState(false);
   const [mfaRequired, setMfaRequired] = useState(false);
   const [mfaCode, setMfaCode] = useState("");
-  const [unverifiedEmail, setUnverifiedEmail] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -53,9 +52,6 @@ function SignInForm() {
         if (err.code === "mfa_required") {
           setMfaRequired(true);
           setNotice("Enter the 6-digit code from your authenticator app to finish signing in.");
-        } else if (err.code === "email_not_verified") {
-          setUnverifiedEmail(true);
-          setError(err.message);
         } else {
           setError(err.message);
         }
@@ -64,20 +60,6 @@ function SignInForm() {
       }
     } finally {
       setSubmitting(false);
-    }
-  }
-
-  async function handleResendVerification() {
-    setError("");
-    setNotice("");
-    try {
-      const res = await apiRequest<{ detail: string }>("/auth/resend-verification/", {
-        method: "POST",
-        body: JSON.stringify({ email: email.trim().toLowerCase() }),
-      });
-      setNotice(res.detail);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not resend verification email.");
     }
   }
 
@@ -110,15 +92,6 @@ function SignInForm() {
           {error && (
             <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-300">
               {error}
-              {unverifiedEmail && (
-                <button
-                  type="button"
-                  onClick={handleResendVerification}
-                  className="ml-2 underline font-medium"
-                >
-                  Resend verification email
-                </button>
-              )}
             </div>
           )}
           {notice && (

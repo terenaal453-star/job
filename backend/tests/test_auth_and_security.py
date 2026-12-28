@@ -45,7 +45,7 @@ def test_signup_verification_login_logout_and_password_lifecycle():
     )
     assert bad.status_code == 400
 
-    # 2. Successful signup -> account unverified, Argon2id hash, no token leaked in response
+    # 2. Successful signup -> immediately verified, logged in via HttpOnly session, Argon2id hash, no token leaked
     ok = client.post(
         "/api/v1/auth/register/",
         {
@@ -57,17 +57,24 @@ def test_signup_verification_login_logout_and_password_lifecycle():
         },
         format="json",
     )
-    assert ok.status_code == 202
+    assert ok.status_code == 201
     assert "token" not in ok.data
-    assert "password" not in str(ok.data).lower()
+    assert "password" not in ok.data["user"]
+    assert "mfa_secret" not in ok.data["user"]
+    assert "argon2$" not in str(ok.data)
+    assert ok.data["user"]["email"] == "alice@example.com"
 
     alice = User.objects.get(email="alice@example.com")
     assert alice.email == "alice@example.com"
-    assert alice.email_verified is False
+    assert alice.email_verified is True
     assert alice.terms_accepted_at is not None
     assert alice.password.startswith("argon2$")
 
-    # 3. Duplicate registration returns generic non-enumerating 202
+    # Immediately authenticated after signup
+    assert client.get("/api/v1/auth/me/").status_code == 200
+    client.post("/api/v1/auth/logout/")
+
+    # 3. Duplicate registration rejected cleanly
     dup = client.post(
         "/api/v1/auth/register/",
         {
@@ -79,29 +86,8 @@ def test_signup_verification_login_logout_and_password_lifecycle():
         },
         format="json",
     )
-    assert dup.status_code == 202
-    assert dup.data["detail"] == ok.data["detail"]
+    assert dup.status_code == 400
     assert User.objects.filter(email="alice@example.com").count() == 1
-
-    # 4. Unverified account cannot log in
-    unv = client.post(
-        "/api/v1/auth/login/",
-        {"email": "alice@example.com", "password": "AliceStrong!Password2026"},
-        format="json",
-    )
-    assert unv.status_code == 403
-    assert unv.data.get("code") == "email_not_verified"
-
-    # 5. Verify email with single-use token
-    vtoken = _extract_token_from_mail()
-    ver = client.post("/api/v1/auth/verify-email/", {"token": vtoken}, format="json")
-    assert ver.status_code == 200
-    alice.refresh_from_db()
-    assert alice.email_verified is True
-
-    # Reusing the same verification token must fail
-    reuse = client.post("/api/v1/auth/verify-email/", {"token": vtoken}, format="json")
-    assert reuse.status_code == 400
 
     # 6. Wrong password returns generic error
     wrong = client.post(

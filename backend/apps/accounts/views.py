@@ -65,32 +65,26 @@ class RegisterView(APIView):
         serializer.is_valid(raise_exception=True)
         email = serializer.validated_data["email"]
 
-        # Generic non-enumerating response for duplicate emails
-        existing = User.objects.filter(email=email).first()
-        if existing:
-            if not existing.email_verified:
-                raw_token = issue_auth_token(existing, "email_verification", ttl_minutes=60 * 24)
-                send_verification_email(existing, raw_token)
-            log_audit(None, "user.register_duplicate_suppressed", "User", "", request=request)
+        if User.objects.filter(email=email).exists():
             return Response(
-                {
-                    "detail": "If this email can be registered, a verification link has been sent. Please check your email inbox."
-                },
-                status=status.HTTP_202_ACCEPTED,
+                {"detail": "An account with this email already exists. Please sign in instead."},
+                status=status.HTTP_400_BAD_REQUEST,
             )
 
         with transaction.atomic():
             user = serializer.save()
+            user.email_verified = True
+            user.save(update_fields=["email_verified", "updated_at"])
             UserPreference.objects.get_or_create(user=user)
-            raw_token = issue_auth_token(user, "email_verification", ttl_minutes=60 * 24)
 
-        send_verification_email(user, raw_token)
+        login(request, user)
+        request.session.cycle_key()
+        request.session.set_expiry(0)
+        record_user_session(user, request, remember_me=False)
         log_audit(user, "user.register", "User", str(user.id), request=request)
         return Response(
-            {
-                "detail": "If this email can be registered, a verification link has been sent. Please check your email inbox."
-            },
-            status=status.HTTP_202_ACCEPTED,
+            {"user": UserSerializer(user).data},
+            status=status.HTTP_201_CREATED,
         )
 
 
@@ -178,15 +172,6 @@ class LoginView(APIView):
             return Response(
                 {"detail": "Invalid email or password."},
                 status=status.HTTP_401_UNAUTHORIZED,
-            )
-
-        if not user.email_verified:
-            return Response(
-                {
-                    "detail": "Please verify your email address before signing in.",
-                    "code": "email_not_verified",
-                },
-                status=status.HTTP_403_FORBIDDEN,
             )
 
         if user.mfa_enabled:

@@ -235,7 +235,7 @@ function SecuritySettingsInner() {
             </Link>
             <h1 className="text-2xl font-semibold tracking-tight">Account Security</h1>
             <p className="text-sm text-slate-500">
-              {user?.email} • Email {user?.email_verified ? "Verified" : "Unverified"} • TOTP MFA {user?.mfa_enabled ? "Enabled" : "Off"}
+              {user?.email} • TOTP MFA {user?.mfa_enabled ? "Enabled" : "Off"}
             </p>
           </div>
           <button onClick={handleExportData} className="btn-secondary">

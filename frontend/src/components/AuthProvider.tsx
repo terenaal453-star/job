@@ -1,7 +1,7 @@
 "use client";
 
 import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
-import { ApiError, apiRequest, onUnauthorized } from "@/lib/api";
+import { ApiError, apiRequest, onBackendOnline, onUnauthorized } from "@/lib/api";
 import type { User } from "@/lib/types";
 
 interface AuthContextValue {
@@ -22,9 +22,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [error, setError] = useState("");
   const [backendOffline, setBackendOffline] = useState(false);
 
-  const refreshUser = useCallback(async (): Promise<User | null> => {
+  const refreshUser = useCallback(async (attempt = 0): Promise<User | null> => {
     try {
-      const me = await apiRequest<User>("/auth/me/", { timeoutMs: 8000 });
+      const me = await apiRequest<User>("/auth/me/", { timeoutMs: 20000 });
       setUser(me);
       setError("");
       setBackendOffline(false);
@@ -38,6 +38,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setUser(null);
       if (err instanceof ApiError) {
         if (err.isNetworkError || err.code === "backend_unreachable") {
+          // Retry once briefly in case Next.js dev mode or Django was still warming up
+          if (attempt === 0) {
+            await new Promise((r) => setTimeout(r, 1500));
+            return refreshUser(1);
+          }
           setBackendOffline(true);
           setError(err.message);
         } else if (err.status !== 401 && err.status !== 403) {
@@ -62,14 +67,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [refreshUser]);
 
   useEffect(() => {
-    return onUnauthorized(() => {
+    const offUnauth = onUnauthorized(() => {
       setUser(null);
     });
+    const offOnline = onBackendOnline(() => {
+      setBackendOffline(false);
+      setError("");
+    });
+    return () => {
+      offUnauth();
+      offOnline();
+    };
   }, []);
 
   const logout = useCallback(async () => {
     try {
-      await apiRequest("/auth/logout/", { method: "POST", timeoutMs: 8000 });
+      await apiRequest("/auth/logout/", { method: "POST", timeoutMs: 12000 });
     } catch {
       // Still clear client state even if session already expired
     } finally {

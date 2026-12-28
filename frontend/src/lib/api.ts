@@ -23,7 +23,7 @@ async function fetchWithTimeout(
   }
 }
 
-export async function ensureCsrf(timeoutMs = 8000): Promise<string> {
+export async function ensureCsrf(timeoutMs = 20000): Promise<string> {
   let token = getCookie("csrftoken");
   if (!token) {
     try {
@@ -72,7 +72,17 @@ function extractErrorMessage(
   status: number,
   isJson: boolean
 ): { message: string; code?: string; isBackendDown: boolean } {
-  if (!isJson && (status === 500 || status === 502 || status === 503 || status === 504)) {
+  const rawText = typeof data === "string" ? data : "";
+  const isProxyRefused =
+    !isJson &&
+    (status === 502 ||
+      status === 503 ||
+      status === 504 ||
+      (status === 500 &&
+        (!rawText ||
+          /ECONNREFUSED|Failed to proxy|connect ECONN/i.test(rawText) ||
+          rawText.trim() === "Internal Server Error")));
+  if (isProxyRefused) {
     return {
       message:
         "Cannot connect to the JobPilot backend server on http://127.0.0.1:8000. Please start the backend (./scripts/start.sh) and try again.",
@@ -116,6 +126,16 @@ export function onUnauthorized(cb: UnauthorizedListener): () => void {
   };
 }
 
+type BackendOnlineListener = () => void;
+let backendOnlineListeners: BackendOnlineListener[] = [];
+
+export function onBackendOnline(cb: BackendOnlineListener): () => void {
+  backendOnlineListeners.push(cb);
+  return () => {
+    backendOnlineListeners = backendOnlineListeners.filter((fn) => fn !== cb);
+  };
+}
+
 export interface ApiRequestOptions extends RequestInit {
   timeoutMs?: number;
 }
@@ -135,7 +155,7 @@ export async function apiRequest<T = unknown>(
   }
 
   if (["POST", "PUT", "PATCH", "DELETE"].includes(method)) {
-    const csrf = await ensureCsrf(timeoutMs > 0 ? timeoutMs : 8000);
+    const csrf = await ensureCsrf(timeoutMs > 0 ? timeoutMs : 20000);
     if (csrf) headers.set("X-CSRFToken", csrf);
   }
 
@@ -165,6 +185,7 @@ export async function apiRequest<T = unknown>(
   }
 
   if (res.status === 204) {
+    backendOnlineListeners.forEach((cb) => cb());
     return undefined as T;
   }
 
@@ -184,9 +205,13 @@ export async function apiRequest<T = unknown>(
       unauthorizedListeners.forEach((cb) => cb());
     }
     const { message, code, isBackendDown } = extractErrorMessage(data, res.status, isJson);
+    if (!isBackendDown) {
+      backendOnlineListeners.forEach((cb) => cb());
+    }
     throw new ApiError(message, res.status, data, code, isBackendDown);
   }
 
+  backendOnlineListeners.forEach((cb) => cb());
   return data as T;
 }
 
