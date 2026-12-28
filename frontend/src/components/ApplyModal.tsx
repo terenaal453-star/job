@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -13,23 +13,62 @@ import {
   RotateCcw,
   Send,
   ShieldAlert,
+  Wifi,
+  WifiOff,
   X,
 } from "lucide-react";
 import { apiRequest, ApiError } from "@/lib/api";
 import type { ApplicationRecord, Job } from "@/lib/types";
+import { FieldVerificationPanel, type LiveFieldRecord } from "./FieldVerificationPanel";
 import { StatusBadge } from "./StatusBadge";
 
 interface LiveState {
   application_id: string;
   status: string;
   step: string;
+  stage?: string;
   action_message: string;
   current_url: string;
+  page_title?: string;
   progress_pct: number;
-  frame_data_uri: string;
+  frame_data_uri?: string;
+  frame_url?: string;
   frame_seq: number;
+  frame_size_bytes?: number;
+  event_version?: number;
+  fields?: LiveFieldRecord[];
+  fields_total?: number;
+  fields_completed?: number;
+  fields_remaining?: number;
+  fields_failed?: number;
   events: Array<{ ts: string; step: string; message: string }>;
 }
+
+const STAGE_LABELS: Record<string, string> = {
+  initializing_browser: "Initializing browser",
+  browser_ready: "Browser ready",
+  opening_application: "Opening application",
+  page_loaded: "Page loaded",
+  detecting_form: "Detecting form",
+  filling_information: "Filling information",
+  verifying_information: "Verifying information",
+  uploading_resume: "Uploading resume",
+  awaiting_manual_input: "Awaiting manual input",
+  awaiting_review: "Awaiting review",
+  ready_for_submission: "Ready for submission",
+  completed: "Completed",
+  failed: "Failed",
+  manual_intervention_required: "Manual intervention required",
+};
+
+const TERMINAL_APP_STATUSES = new Set([
+  "submitted",
+  "submission_uncertain",
+  "application_failed",
+  "ready_to_apply",
+  "ready_to_review",
+  "waiting_for_info",
+]);
 
 interface ApplyModalProps {
   job: Job;
@@ -42,12 +81,14 @@ interface ApplyModalProps {
 export function ApplyModal({
   job,
   initialApplication = null,
-  mode = "apply",
+  mode = "preview",
   onClose,
   onUpdated,
 }: ApplyModalProps) {
   const [app, setApp] = useState<ApplicationRecord | null>(initialApplication);
   const [live, setLive] = useState<LiveState | null>(null);
+  const [frameSrc, setFrameSrc] = useState<string>("");
+  const [streamMode, setStreamMode] = useState<"sse" | "polling" | "idle">("idle");
   const [loading, setLoading] = useState(!initialApplication);
   const [submitting, setSubmitting] = useState(false);
   const [showBrowser, setShowBrowser] = useState(true);
@@ -56,16 +97,27 @@ export function ApplyModal({
   const [previewEdits, setPreviewEdits] = useState<Record<string, string>>({});
   const [saveFlags, setSaveFlags] = useState<Record<string, boolean>>({});
   const [copiedKey, setCopiedKey] = useState("");
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
-  function stopPolling() {
-    if (pollRef.current) {
-      clearInterval(pollRef.current);
-      pollRef.current = null;
+  const esRef = useRef<EventSource | null>(null);
+  const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pollInFlightRef = useRef(false);
+  const lastSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  const stopStreams = useCallback(() => {
+    if (esRef.current) {
+      esRef.current.close();
+      esRef.current = null;
     }
-  }
+    if (pollTimerRef.current) {
+      clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+    pollInFlightRef.current = false;
+    setStreamMode("idle");
+  }, []);
 
-  function initFormState(record: ApplicationRecord) {
+  const initFormState = useCallback((record: ApplicationRecord) => {
     const initial: Record<string, string> = {};
     const flags: Record<string, boolean> = {};
     for (const q of record.missing_questions || []) {
@@ -81,56 +133,148 @@ export function ApplyModal({
       }
     }
     setPreviewEdits(edits);
-  }
+  }, []);
 
-  function startPolling(appId: string) {
-    stopPolling();
-    const tick = async () => {
+  const applyLiveUpdate = useCallback((nextLive: LiveState) => {
+    if (!nextLive) return;
+    setLive(nextLive);
+    if (nextLive.frame_seq && nextLive.frame_seq !== lastSeqRef.current) {
+      lastSeqRef.current = nextLive.frame_seq;
+      if (nextLive.frame_url) {
+        setFrameSrc(nextLive.frame_url);
+      } else if (nextLive.frame_data_uri) {
+        setFrameSrc(nextLive.frame_data_uri);
+      }
+    } else if (!frameSrc && nextLive.frame_data_uri) {
+      setFrameSrc(nextLive.frame_data_uri);
+    }
+  }, [frameSrc]);
+
+  const fetchFinalApplication = useCallback(
+    async (appId: string) => {
       try {
         const res = await apiRequest<{ live: LiveState; application: ApplicationRecord }>(
-          `/applications/${appId}/live/`
+          `/applications/${appId}/live/?include_frame=0`
         );
-        if (res.live) setLive(res.live);
+        if (!mountedRef.current) return;
+        if (res.live) applyLiveUpdate(res.live);
         if (res.application) {
           setApp(res.application);
-          if (res.application.status !== "in_progress") {
-            stopPolling();
-            initFormState(res.application);
-            onUpdated(res.application);
-          }
+          initFormState(res.application);
+          onUpdated(res.application);
         }
       } catch {
-        // Keep polling gracefully on transient error
+        // ignore transient refresh failure
       }
-    };
-    tick();
-    pollRef.current = setInterval(tick, 900);
-  }
+    },
+    [applyLiveUpdate, initFormState, onUpdated]
+  );
+
+  const startPollingFallback = useCallback(
+    (appId: string) => {
+      if (pollTimerRef.current || !mountedRef.current) return;
+      setStreamMode("polling");
+
+      const tick = async () => {
+        if (!mountedRef.current || pollInFlightRef.current) return;
+        pollInFlightRef.current = true;
+        try {
+          const res = await apiRequest<{ live: LiveState; application: ApplicationRecord }>(
+            `/applications/${appId}/live/?since_seq=${lastSeqRef.current}&include_frame=0`,
+            { timeoutMs: 10000 }
+          );
+          if (!mountedRef.current) return;
+          if (res.live) applyLiveUpdate(res.live);
+          if (res.application) {
+            setApp(res.application);
+            if (TERMINAL_APP_STATUSES.has(res.application.status)) {
+              initFormState(res.application);
+              onUpdated(res.application);
+              stopStreams();
+              return;
+            }
+          }
+        } catch {
+          // retry smoothly on next tick
+        } finally {
+          pollInFlightRef.current = false;
+        }
+        if (mountedRef.current) {
+          pollTimerRef.current = setTimeout(tick, 1200);
+        }
+      };
+      tick();
+    },
+    [applyLiveUpdate, initFormState, onUpdated, stopStreams]
+  );
+
+  const startLiveStream = useCallback(
+    (appId: string) => {
+      stopStreams();
+      if (typeof EventSource === "undefined") {
+        startPollingFallback(appId);
+        return;
+      }
+      setStreamMode("sse");
+      const es = new EventSource(`/api/v1/applications/${appId}/live/events/`, {
+        withCredentials: true,
+      });
+      esRef.current = es;
+
+      const handlePayload = (ev: MessageEvent) => {
+        if (!mountedRef.current) return;
+        try {
+          const data = JSON.parse(ev.data) as LiveState;
+          applyLiveUpdate(data);
+          if (data.status && TERMINAL_APP_STATUSES.has(data.status)) {
+            fetchFinalApplication(appId);
+            stopStreams();
+          }
+        } catch {
+          // ignore malformed heartbeat
+        }
+      };
+
+      es.addEventListener("snapshot", handlePayload);
+      es.addEventListener("update", handlePayload);
+      es.addEventListener("done", () => {
+        if (!mountedRef.current) return;
+        fetchFinalApplication(appId);
+        stopStreams();
+      });
+      es.onerror = () => {
+        if (esRef.current) {
+          esRef.current.close();
+          esRef.current = null;
+        }
+        if (mountedRef.current) {
+          startPollingFallback(appId);
+        }
+      };
+    },
+    [applyLiveUpdate, fetchFinalApplication, startPollingFallback, stopStreams]
+  );
 
   async function startApply(runMode: "apply" | "preview" | "submit" = mode) {
     setLoading(true);
     setError("");
-    stopPolling();
+    lastSeqRef.current = 0;
+    setFrameSrc("");
+    stopStreams();
     try {
+      // Clicking Apply always runs in Preview/Review mode unless explicit Submit is requested
+      const effectiveMode = runMode === "submit" ? "submit" : "preview";
       const res = await apiRequest<ApplicationRecord>("/applications/apply/", {
         method: "POST",
-        body: JSON.stringify({ job_id: job.id, async_mode: true, mode: runMode }),
+        body: JSON.stringify({ job_id: job.id, async_mode: true, mode: effectiveMode }),
       });
       setApp(res);
       initFormState(res);
       onUpdated(res);
       if (res.status === "in_progress") {
-        startPolling(res.id);
+        startLiveStream(res.id);
       } else {
-        // Still load any final snapshot if available
-        try {
-          const snap = await apiRequest<{ live: LiveState; application: ApplicationRecord }>(
-            `/applications/${res.id}/live/`
-          );
-          if (snap.live) setLive(snap.live);
-        } catch {
-          // ignore
-        }
+        await fetchFinalApplication(res.id);
       }
     } catch (err) {
       if (err instanceof ApiError && err.status === 409 && err.data) {
@@ -158,7 +302,7 @@ export function ApplyModal({
       initFormState(res);
       onUpdated(res);
       if (res.status === "in_progress") {
-        startPolling(res.id);
+        startLiveStream(res.id);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not submit application.");
@@ -168,24 +312,21 @@ export function ApplyModal({
   }
 
   useEffect(() => {
+    mountedRef.current = true;
     if (initialApplication) {
       initFormState(initialApplication);
-      // Fetch latest live frame/snapshot
-      apiRequest<{ live: LiveState; application: ApplicationRecord }>(
-        `/applications/${initialApplication.id}/live/`
-      )
-        .then((res) => {
-          if (res.live) setLive(res.live);
-          if (res.application) setApp(res.application);
-          if (res.application?.status === "in_progress") {
-            startPolling(initialApplication.id);
-          }
-        })
-        .catch(() => {});
+      fetchFinalApplication(initialApplication.id).then(() => {
+        if (initialApplication.status === "in_progress") {
+          startLiveStream(initialApplication.id);
+        }
+      });
     } else {
-      startApply();
+      startApply(mode);
     }
-    return () => stopPolling();
+    return () => {
+      mountedRef.current = false;
+      stopStreams();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [job.id]);
 
@@ -214,7 +355,7 @@ export function ApplyModal({
       initFormState(res);
       onUpdated(res);
       if (res.status === "in_progress") {
-        startPolling(res.id);
+        startLiveStream(res.id);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not submit answers.");
@@ -231,11 +372,13 @@ export function ApplyModal({
 
   const isRunning = loading || app?.status === "in_progress";
   const displayUrl = live?.current_url || job.apply_url;
-  const pct = live?.progress_pct ?? (isRunning ? 15 : 100);
+  const stageLabel = (live?.stage && STAGE_LABELS[live.stage]) || live?.stage || "";
+  const pct = live?.progress_pct ?? (isRunning ? 8 : 100);
+  const frameKb = live?.frame_size_bytes ? `${Math.round(live.frame_size_bytes / 1024)} KB` : "";
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-sm">
-      <div className="card max-h-[92vh] w-full max-w-3xl overflow-y-auto p-6">
+      <div className="card max-h-[92vh] w-full max-w-4xl overflow-y-auto p-6">
         <div className="flex items-start justify-between gap-4 border-b border-slate-100 pb-4 dark:border-slate-800">
           <div className="min-w-0">
             <h2 className="truncate text-lg font-semibold text-slate-900 dark:text-slate-100">
@@ -244,6 +387,9 @@ export function ApplyModal({
             <p className="text-sm text-slate-500">
               {job.company_name} · {job.location || "Remote / Unspecified"} ·{" "}
               <span className="uppercase">{job.ats_platform || job.source_code}</span>
+              {live?.page_title && (
+                <span className="ml-2 text-xs text-slate-400">({live.page_title})</span>
+              )}
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -254,7 +400,7 @@ export function ApplyModal({
               title="Toggle live browser window"
             >
               <Monitor className="h-3.5 w-3.5" />
-              {showBrowser ? "Hide Browser" : "Show Browser"}
+              {showBrowser ? "Hide Preview" : "Show Preview"}
             </button>
             <button
               onClick={onClose}
@@ -269,7 +415,6 @@ export function ApplyModal({
         {/* Live Visual Mini Browser Window */}
         {showBrowser && (
           <div className="mt-4 overflow-hidden rounded-xl border border-slate-300 bg-slate-900 shadow-lg dark:border-slate-700">
-            {/* Browser Chrome Header */}
             <div className="flex items-center gap-3 border-b border-slate-700 bg-slate-800 px-3 py-2">
               <div className="flex items-center gap-1.5">
                 <span className="h-2.5 w-2.5 rounded-full bg-rose-500/80" />
@@ -281,10 +426,19 @@ export function ApplyModal({
                 <span className="truncate font-mono">{displayUrl}</span>
               </div>
               <div className="flex shrink-0 items-center gap-2 text-[11px] text-slate-300">
-                {isRunning && (
-                  <span className="inline-flex items-center gap-1 text-sky-400">
-                    <span className="h-2 w-2 animate-pulse rounded-full bg-sky-400" />
-                    Live
+                {streamMode === "sse" && isRunning && (
+                  <span className="inline-flex items-center gap-1 text-emerald-400" title="Live Server-Sent Events stream">
+                    <Wifi className="h-3 w-3" /> Live
+                  </span>
+                )}
+                {streamMode === "polling" && isRunning && (
+                  <span className="inline-flex items-center gap-1 text-amber-300" title="Polling fallback active">
+                    <WifiOff className="h-3 w-3" /> Poll
+                  </span>
+                )}
+                {frameKb && (
+                  <span className="hidden rounded bg-slate-700/80 px-1.5 py-0.5 font-mono text-[10px] sm:inline">
+                    {frameKb}
                   </span>
                 )}
                 <span className="rounded bg-slate-700 px-1.5 py-0.5 font-mono text-[10px]">
@@ -293,10 +447,9 @@ export function ApplyModal({
               </div>
             </div>
 
-            {/* Progress Bar */}
             <div className="h-1 w-full bg-slate-800">
               <div
-                className={`h-full transition-all duration-500 ${
+                className={`h-full transition-all duration-300 ${
                   app?.status === "application_failed"
                     ? "bg-rose-500"
                     : app?.status === "submitted"
@@ -307,14 +460,13 @@ export function ApplyModal({
               />
             </div>
 
-            {/* Live Viewport Screenshot */}
             <div className="relative flex min-h-[240px] max-h-[340px] items-center justify-center overflow-hidden bg-slate-950">
-              {live?.frame_data_uri ? (
+              {frameSrc ? (
                 // eslint-disable-next-line @next/next/no-img-element
                 <img
-                  src={live.frame_data_uri}
+                  src={frameSrc}
                   alt="Live application browser preview"
-                  className="h-full max-h-[340px] w-full object-contain bg-white"
+                  className="h-full max-h-[340px] w-full bg-white object-contain"
                 />
               ) : (
                 <div className="flex flex-col items-center gap-2.5 p-8 text-center text-slate-400">
@@ -324,24 +476,27 @@ export function ApplyModal({
                     <Globe className="h-7 w-7 text-slate-500" />
                   )}
                   <div className="text-xs font-medium text-slate-200">
+                    {stageLabel ? `${stageLabel}: ` : ""}
                     {live?.action_message ||
                       (isRunning
-                        ? "Starting Chromium browser and loading the application page..."
+                        ? "Launching Chromium browser and loading application page..."
                         : app?.status === "ready_to_apply"
-                          ? "This portal uses login/anti-bot protection — prepared answers are ready below."
+                          ? "This portal requires manual login/CAPTCHA — prepared answers are ready below."
                           : "No browser screenshot captured for this run yet.")}
                   </div>
                 </div>
               )}
             </div>
 
-            {/* Live Action Footer */}
             <div className="flex items-center justify-between gap-3 border-t border-slate-700 bg-slate-800/90 px-3 py-1.5 text-[11px] text-slate-300">
               <div className="flex min-w-0 items-center gap-2">
                 {isRunning && <Loader2 className="h-3 w-3 shrink-0 animate-spin text-sky-400" />}
-                <span className="truncate">
-                  {live?.action_message || "Ready"}
-                </span>
+                {stageLabel && (
+                  <span className="shrink-0 rounded bg-slate-700 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
+                    {stageLabel}
+                  </span>
+                )}
+                <span className="truncate">{live?.action_message || "Ready"}</span>
               </div>
               <a
                 href={displayUrl}
@@ -355,6 +510,19 @@ export function ApplyModal({
           </div>
         )}
 
+        {/* Dedicated Real-Time Field Verification Panel */}
+        {(live?.fields && live.fields.length > 0) && (
+          <div className="mt-4">
+            <FieldVerificationPanel
+              fields={live.fields}
+              total={live.fields_total ?? live.fields.length}
+              completed={live.fields_completed ?? 0}
+              remaining={live.fields_remaining ?? 0}
+              failed={live.fields_failed ?? 0}
+            />
+          </div>
+        )}
+
         {error && (
           <div className="mt-4 flex items-start justify-between gap-3 rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700 dark:border-rose-900 dark:bg-rose-950/50 dark:text-rose-300">
             <div className="flex items-start gap-2">
@@ -362,7 +530,7 @@ export function ApplyModal({
               <span>{error}</span>
             </div>
             {app?.status !== "submitted" && (
-              <button onClick={() => startApply(mode)} className="btn-secondary shrink-0 px-2.5 py-1 text-xs">
+              <button onClick={() => startApply("preview")} className="btn-secondary shrink-0 px-2.5 py-1 text-xs">
                 <RotateCcw className="h-3.5 w-3.5" /> Retry
               </button>
             )}
@@ -383,8 +551,8 @@ export function ApplyModal({
               </div>
               <div className="flex items-center gap-3">
                 {(app.status === "application_failed" || app.status === "submission_uncertain") && (
-                  <button onClick={() => startApply(mode)} className="btn-secondary px-2.5 py-1 text-xs">
-                    <RotateCcw className="h-3.5 w-3.5" /> Retry Apply
+                  <button onClick={() => startApply("preview")} className="btn-secondary px-2.5 py-1 text-xs">
+                    <RotateCcw className="h-3.5 w-3.5" /> Re-run Preview
                   </button>
                 )}
                 <a
@@ -403,10 +571,10 @@ export function ApplyModal({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h3 className="text-sm font-semibold text-violet-900 dark:text-violet-200">
-                      Preview: AI-Filled Application Data ({(app.answers || []).length} field{(app.answers || []).length === 1 ? "" : "s"})
+                      Review Before Submitting ({(app.answers || []).length} verified field{(app.answers || []).length === 1 ? "" : "s"})
                     </h3>
                     <p className="text-xs text-violet-700 dark:text-violet-300">
-                      Review or edit any value below, then click <strong>Final Submit Application</strong>. Nothing has been submitted yet.
+                      Nothing has been submitted yet. Review or edit any field below, then explicitly click <strong>Submit Application</strong>.
                     </p>
                   </div>
                 </div>
@@ -423,7 +591,7 @@ export function ApplyModal({
                       </div>
                       {ans.field_type === "file" ? (
                         <div className="font-mono text-emerald-700 dark:text-emerald-400">
-                          Attached: {ans.answer_text}
+                          Attached &amp; verified: {ans.answer_text}
                         </div>
                       ) : (
                         <input
@@ -452,7 +620,7 @@ export function ApplyModal({
                     className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-emerald-700 disabled:opacity-50"
                   >
                     {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
-                    Final Submit Application
+                    Submit Application
                   </button>
                 </div>
               </div>
@@ -462,7 +630,7 @@ export function ApplyModal({
               <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-emerald-900 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-200">
                 <div className="flex items-center gap-2 font-semibold">
                   <CheckCircle2 className="h-5 w-5 text-emerald-600" />
-                  Application Submitted & Verified
+                  Application Submitted &amp; Verified
                 </div>
                 {app.confirmation_reference && (
                   <p className="mt-2 text-sm">
@@ -486,7 +654,7 @@ export function ApplyModal({
             {app.status === "waiting_for_info" && (
               <form onSubmit={handleSubmitAnswers} className="space-y-4">
                 <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-300">
-                  JobPilot filled all known fields and paused only for the missing or sensitive questions below. Confirm your answers to save them to Candidate Memory and resume automatically in the live window above.
+                  JobPilot filled all known fields and paused only for the missing or sensitive questions below. Confirm your answers to save them to Candidate Memory and resume automatically.
                 </div>
                 {(app.missing_questions || []).map((q) => (
                   <div key={q.field_key} className="rounded-lg border border-slate-200 p-3.5 dark:border-slate-700">
@@ -583,7 +751,7 @@ export function ApplyModal({
                   </button>
                   <button type="submit" disabled={submitting} className="btn-accent">
                     {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
-                    Save Answers & Resume Application
+                    Save Answers &amp; Resume Preview
                   </button>
                 </div>
               </form>
@@ -655,20 +823,21 @@ export function ApplyModal({
 
             {app.status === "submission_uncertain" && (
               <div className="rounded-lg border border-orange-200 bg-orange-50 p-3 text-sm text-orange-800">
-                Submit was clicked, but the confirmation message was ambiguous. Please review the screenshot above or open the official page before marking it submitted.
+                Submit was clicked, but the confirmation message was ambiguous. Do not retry blindly — review the screenshot above or open the official page before marking it submitted.
               </div>
             )}
 
             {((live?.events && live.events.length > 0) || (app.logs && app.logs.length > 0)) && (
               <div className="border-t border-slate-100 pt-3 dark:border-slate-800">
                 <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-400">
-                  Live Activity Log
+                  Real-Time Activity Log
                 </p>
-                <div className="max-h-36 space-y-1 overflow-y-auto rounded-lg bg-slate-50 p-2.5 font-mono text-[11px] text-slate-600 dark:bg-slate-950 dark:text-slate-400">
-                  {live?.events && live.events.length > 0 && app.status === "in_progress"
+                <div className="max-h-40 space-y-1 overflow-y-auto rounded-lg bg-slate-50 p-2.5 font-mono text-[11px] text-slate-600 dark:bg-slate-950 dark:text-slate-400">
+                  {live?.events && live.events.length > 0
                     ? live.events.map((ev, i) => (
                         <div key={i}>
-                          <span className="text-slate-400">[{ev.ts} {ev.step}]</span> {ev.message}
+                          <span className="text-slate-400">{ev.ts} — </span>
+                          <span>{ev.message}</span>
                         </div>
                       ))
                     : (app.logs || []).map((l) => (

@@ -1,4 +1,7 @@
-from django.http import FileResponse
+import json
+import time
+
+from django.http import FileResponse, HttpResponse, StreamingHttpResponse
 from django.shortcuts import get_object_or_404
 from rest_framework import generics, status
 from rest_framework.response import Response
@@ -50,13 +53,89 @@ class ApplicationLiveStatusView(APIView):
             pk=pk,
             user=request.user,
         )
-        live = get_live_state(str(app.id), owner_id=str(request.user.id))
+        since_seq_raw = request.query_params.get("since_seq")
+        since_seq = int(since_seq_raw) if (since_seq_raw and since_seq_raw.isdigit()) else None
+        include_frame = request.query_params.get("include_frame", "1") != "0"
+
+        live = get_live_state(
+            str(app.id),
+            owner_id=str(request.user.id),
+            since_seq=since_seq,
+            include_frame=include_frame,
+        )
+        if live.get("frame_seq"):
+            live["frame_url"] = f"/api/v1/applications/{app.id}/live/frame/?seq={live['frame_seq']}"
         return Response(
             {
                 "live": live,
                 "application": ApplicationSerializer(app).data,
             }
         )
+
+
+class ApplicationLiveFrameView(APIView):
+    """Serve owner-scoped binary JPEG viewport frame with ETag caching (zero base64 bloat)."""
+
+    def get(self, request, pk):
+        from apps.browser_automation.live_preview import get_frame_bytes
+
+        app = get_object_or_404(Application.objects.only("id", "user_id"), pk=pk, user=request.user)
+        jpeg_bytes, etag_hash, _ = get_frame_bytes(str(app.id), owner_id=str(request.user.id))
+        if not jpeg_bytes:
+            return Response(status=status.HTTP_204_NO_CONTENT)
+        etag = f'"{etag_hash}"'
+        if request.META.get("HTTP_IF_NONE_MATCH") == etag:
+            return HttpResponse(status=304)
+        resp = HttpResponse(jpeg_bytes, content_type="image/jpeg")
+        resp["ETag"] = etag
+        resp["Cache-Control"] = "private, no-cache"
+        resp["X-Content-Type-Options"] = "nosniff"
+        return resp
+
+
+class ApplicationLiveEventsView(APIView):
+    """
+    Owner-scoped Server-Sent Events (SSE) stream delivering instant stage & field-verification
+    updates without overlapping polling requests or oversized screenshot payloads.
+    """
+
+    def get(self, request, pk):
+        from apps.browser_automation.live_preview import TERMINAL_STATUSES, get_live_state, wait_for_next_event
+
+        app = get_object_or_404(Application.objects.only("id", "user_id", "status"), pk=pk, user=request.user)
+        app_id = str(app.id)
+        owner_id = str(request.user.id)
+
+        def stream():
+            initial = get_live_state(app_id, owner_id=owner_id, include_frame=False)
+            if initial.get("frame_seq"):
+                initial["frame_url"] = f"/api/v1/applications/{app_id}/live/frame/?seq={initial['frame_seq']}"
+            yield f"event: snapshot\ndata: {json.dumps(initial)}\n\n"
+
+            last_ver = int(initial.get("event_version") or 0)
+            if initial.get("status") in TERMINAL_STATUSES or app.status in TERMINAL_STATUSES:
+                yield "event: done\ndata: {}\n\n"
+                return
+
+            deadline = time.time() + 180.0  # bounded stream lifetime
+            while time.time() < deadline:
+                changed, payload = wait_for_next_event(app_id, owner_id, last_ver, timeout_s=10.0)
+                if not changed:
+                    yield ": keepalive\n\n"
+                    continue
+                last_ver = int(payload.get("event_version") or last_ver)
+                yield f"event: update\ndata: {json.dumps(payload)}\n\n"
+                if payload.get("status") in TERMINAL_STATUSES:
+                    yield "event: done\ndata: {}\n\n"
+                    return
+
+            yield "event: done\ndata: {}\n\n"
+
+        resp = StreamingHttpResponse(stream(), content_type="text/event-stream")
+        resp["Cache-Control"] = "no-cache, no-store"
+        resp["X-Accel-Buffering"] = "no"
+        resp["X-Content-Type-Options"] = "nosniff"
+        return resp
 
 
 class ApplyToJobView(APIView):
@@ -69,9 +148,9 @@ class ApplyToJobView(APIView):
         job = get_object_or_404(Job, pk=job_id)
         async_param = request.data.get("async_mode")
         async_mode = None if async_param is None else str(async_param).lower() != "false"
-        mode = str(request.data.get("mode") or "apply").lower()
+        mode = str(request.data.get("mode") or "preview").lower()
         if mode not in {"apply", "preview", "submit"}:
-            mode = "apply"
+            mode = "preview"
         app, code = initiate_or_resume_application(
             user=request.user,
             job=job,

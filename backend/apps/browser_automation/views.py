@@ -135,3 +135,18 @@ class SeleniumOpenLoginView(APIView):
         res = launch_interactive_login_browser(request.user, url, portal_code=portal_code)
         log_audit(request.user, "selenium.open_login", "BrowserSessionReference", portal_code, {"url": url}, request=request)
         return Response(res)
+
+
+class BrowserStopManagedView(APIView):
+    """Safely close ONLY a JobPilot-managed browser process owned by the requesting user."""
+
+    def post(self, request):
+        from .browser_manager import stop_managed_browser
+
+        engine = (request.data.get("engine") or "selenium").strip().lower()
+        portal_code = (request.data.get("portal_code") or "").strip().lower()
+        if engine not in {"selenium", "playwright"} or not SAFE_PORTAL_CODE_RE.match(portal_code):
+            return Response({"detail": "Valid engine and portal_code are required."}, status=status.HTTP_400_BAD_REQUEST)
+        stopped = stop_managed_browser(engine, str(request.user.id), portal_code)
+        log_audit(request.user, "browser.stop_managed", "BrowserSessionReference", portal_code, {"engine": engine, "stopped": stopped}, request=request)
+        return Response({"stopped": stopped})

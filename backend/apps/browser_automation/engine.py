@@ -14,7 +14,14 @@ from playwright.sync_api import sync_playwright
 from apps.candidate_memory.services import record_memory_usage, resolve_question_answer
 from core.security import sanitize_untrusted_text
 from .adapters import AdapterProfile, select_adapter
-from .live_preview import init_live_state, update_live_state
+from .browser_manager import get_browser_environment
+from .field_verifier import (
+    READ_ACTUAL_VALUE_JS,
+    SET_REACT_VALUE_JS,
+    mask_preview_value,
+    verify_field_value,
+)
+from .live_preview import init_live_state, update_live_state, upsert_field_status
 from .models import BrowserSessionReference
 
 logger = logging.getLogger(__name__)
@@ -307,26 +314,35 @@ def _run_playwright_flow(
     def add_log(step: str, msg: str, level: str = "info", details: dict | None = None):
         logs.append({"step": step, "message": msg, "level": level, "details": details or {}})
 
-    def _capture(page, step: str, msg: str, pct: int, status_override: str | None = None):
+    def _capture(page, step: str, msg: str, pct: int, status_override: str | None = None, *, stage: str | None = None, force: bool = False):
         img_bytes = None
         cur_url = job.apply_url
+        cur_title = ""
         if page is not None:
             try:
                 cur_url = page.url or job.apply_url
             except Exception:
                 pass
             try:
-                img_bytes = page.screenshot(type="jpeg", quality=58, full_page=False, timeout=5000)
+                cur_title = page.title() or ""
+            except Exception:
+                pass
+            try:
+                img_bytes = page.screenshot(type="jpeg", quality=55, full_page=False, timeout=5000)
             except Exception:
                 pass
         update_live_state(
             app_id,
             step=step,
+            stage=stage or step,
             action_message=msg,
             current_url=cur_url,
+            page_title=cur_title,
             progress_pct=pct,
             status=status_override,
             screenshot_bytes=img_bytes,
+            min_frame_interval_s=0.6,
+            force_frame=force,
         )
 
     add_log("adapter_selected", f"Selected {adapter.name} for {job.apply_url}")
@@ -386,11 +402,29 @@ def _run_playwright_flow(
         return res
 
     try:
+        env_info = get_browser_environment()
+        if not env_info["playwright_chromium_installed"] and not env_info["chrome_available"]:
+            err_msg = env_info["missing_browser_message"]
+            add_log("browser_missing", err_msg, level="error")
+            update_live_state(app_id, step="browser_missing", stage="failed", action_message=err_msg, progress_pct=100, status="application_failed")
+            return _finalize(AutomationResult(
+                outcome="failed",
+                adapter_code=adapter.code,
+                error_message=err_msg,
+                handoff_payload=handoff_snapshot,
+                logs=logs,
+            ))
+
         with sync_playwright() as p:
-            browser = p.chromium.launch(
-                headless=getattr(settings, "PLAYWRIGHT_HEADLESS", True),
-                args=["--disable-dev-shm-usage"],
-            )
+            update_live_state(app_id, step="browser_ready", stage="initializing_browser", action_message="Starting Chromium browser...", progress_pct=12)
+            launch_kwargs: dict[str, Any] = {
+                "headless": getattr(settings, "PLAYWRIGHT_HEADLESS", True),
+                "args": ["--disable-dev-shm-usage"],
+            }
+            if not env_info["playwright_chromium_installed"] and env_info["system_chrome_path"]:
+                launch_kwargs["executable_path"] = env_info["system_chrome_path"]
+            browser = p.chromium.launch(**launch_kwargs)
+            update_live_state(app_id, step="browser_ready", stage="browser_ready", action_message="Chromium browser ready.", progress_pct=15)
             context_kwargs: dict[str, Any] = {"viewport": {"width": 1024, "height": 640}}
             if storage_state:
                 context_kwargs["storage_state"] = storage_state
@@ -401,18 +435,18 @@ def _run_playwright_flow(
             page.set_default_timeout(timeout_ms)
 
             add_log("navigate", f"Opening application page: {job.apply_url}")
-            update_live_state(app_id, step="navigate", action_message=f"Opening {domain}...", current_url=job.apply_url, progress_pct=18)
+            update_live_state(app_id, step="navigate", stage="opening_application", action_message=f"Opening {domain}...", current_url=job.apply_url, progress_pct=18)
             resp = None
             try:
                 resp = page.goto(job.apply_url, wait_until="domcontentloaded", timeout=max(timeout_ms, 45000))
             except Exception as nav_exc:
                 add_log("navigate_retry", f"Slow load ({nav_exc}); retrying with commit wait...", level="warning")
-                update_live_state(app_id, step="navigate_retry", action_message=f"Slow connection on {domain} — retrying...", current_url=job.apply_url, progress_pct=22)
+                update_live_state(app_id, step="navigate_retry", stage="opening_application", action_message=f"Slow connection on {domain} — retrying...", current_url=job.apply_url, progress_pct=22)
                 resp = page.goto(job.apply_url, wait_until="commit", timeout=45000)
-                page.wait_for_timeout(2500)
-            _capture(page, "page_loaded", f"Loaded {domain} — inspecting page...", 28)
+                page.wait_for_timeout(1200)
+            _capture(page, "page_loaded", f"Loaded {domain} — inspecting form...", 28, stage="page_loaded", force=True)
             if resp and resp.status in {404, 410}:
-                _capture(page, "expired", f"Page returned HTTP {resp.status} (expired).", 100, status_override="application_failed")
+                _capture(page, "expired", f"Page returned HTTP {resp.status} (expired).", 100, status_override="application_failed", stage="failed", force=True)
                 browser.close()
                 return AutomationResult(
                     outcome="failed",
@@ -422,15 +456,14 @@ def _run_playwright_flow(
                 )
 
             try:
-                page.wait_for_load_state("networkidle", timeout=4000)
+                page.wait_for_selector("input, textarea, select, button", timeout=3000)
             except Exception:
                 pass
 
-            # Check security gate before doing anything
             gated, gate_reason = _detect_security_gate(page)
             if gated:
                 add_log("security_gate", gate_reason, level="warning")
-                _capture(page, "security_gate", gate_reason, 100, status_override="ready_to_apply")
+                _capture(page, "security_gate", gate_reason, 100, status_override="ready_to_apply", stage="manual_intervention_required", force=True)
                 handoff = handoff_snapshot
                 browser.close()
                 return _finalize(AutomationResult(
@@ -449,6 +482,7 @@ def _run_playwright_flow(
                 gated, gate_reason = _detect_security_gate(page)
                 if gated:
                     add_log("security_gate", gate_reason, level="warning")
+                    _capture(page, "security_gate", gate_reason, 100, status_override="ready_to_apply", stage="manual_intervention_required", force=True)
                     handoff = handoff_snapshot
                     browser.close()
                     return _finalize(AutomationResult(
@@ -463,7 +497,19 @@ def _run_playwright_flow(
 
                 fields = page.evaluate(INSPECT_FIELDS_JS)
                 add_log("form_detected", f"Step {step_idx}: detected {len(fields)} form fields.")
-                _capture(page, "form_detected", f"Step {step_idx}: detected {len(fields)} form field(s)...", min(70, 35 + step_idx * 10))
+                update_live_state(app_id, step="form_detected", stage="detecting_form", action_message=f"Step {step_idx}: detected {len(fields)} form field(s).", progress_pct=min(70, 35 + step_idx * 8))
+
+                for f_seed in fields:
+                    seed_lbl, _ = sanitize_untrusted_text(f_seed.get("label") or f_seed.get("field_key") or "", max_length=160)
+                    upsert_field_status(
+                        app_id,
+                        field_key=f_seed.get("field_key", ""),
+                        label=seed_lbl,
+                        field_type=f_seed.get("field_type", "text"),
+                        actual_value=mask_preview_value(seed_lbl, str(f_seed.get("current_value") or "")),
+                        status="pending",
+                        required=bool(f_seed.get("required")),
+                    )
 
                 if not fields and step_idx == 1:
                     # Maybe there's an initial "Apply for this job" button to reveal the form
@@ -506,16 +552,47 @@ def _run_playwright_flow(
                     # Handle file uploads (resume)
                     if f_type == "file":
                         if resume_path and Path(resume_path).exists():
-                            page.locator(selector).first.set_input_files(resume_path)
-                            filled_answers.append({
-                                "field_key": f_key,
-                                "question_text": clean_label or "Resume Upload",
-                                "answer_text": Path(resume_path).name,
-                                "field_type": "file",
-                                "source": "resume_file",
-                            })
-                            add_log("file_uploaded", f"Uploaded resume {Path(resume_path).name} into {f_key}")
+                            expected_name = Path(resume_path).name
+                            update_live_state(app_id, stage="uploading_resume", action_message=f"Uploading {expected_name}...")
+                            upsert_field_status(app_id, field_key=f_key, label=clean_label or "Resume Upload", field_type="file", expected_value=expected_name, status="filling", source="resume_file", required=required)
+                            try:
+                                page.locator(selector).first.set_input_files(resume_path)
+                                actual_file = page.evaluate("([sel, ft]) => (" + READ_ACTUAL_VALUE_JS + ")(sel, ft)", [selector, "file"])
+                                ok_file, st_file, rsn_file = verify_field_value(expected_name, actual_file, "file")
+                                upsert_field_status(app_id, field_key=f_key, label=clean_label or "Resume Upload", field_type="file", expected_value=expected_name, actual_value=str(actual_file or ""), status=st_file, reason=rsn_file, source="resume_file", required=required, log_event=True)
+                                if ok_file:
+                                    filled_answers.append({
+                                        "field_key": f_key,
+                                        "question_text": clean_label or "Resume Upload",
+                                        "answer_text": expected_name,
+                                        "field_type": "file",
+                                        "source": "resume_file",
+                                    })
+                                    add_log("file_uploaded", f"Uploaded and verified resume {expected_name}")
+                                elif required:
+                                    missing_on_step.append({
+                                        "field_key": f_key,
+                                        "question": clean_label or "Resume file upload",
+                                        "field_type": "file",
+                                        "required": True,
+                                        "options": [],
+                                        "category": "other",
+                                        "is_sensitive": False,
+                                    })
+                            except Exception as file_exc:
+                                upsert_field_status(app_id, field_key=f_key, label=clean_label or "Resume Upload", field_type="file", expected_value=expected_name, status="failed", reason=str(file_exc)[:180], source="resume_file", required=required, log_event=True)
+                                if required:
+                                    missing_on_step.append({
+                                        "field_key": f_key,
+                                        "question": clean_label or "Resume file upload",
+                                        "field_type": "file",
+                                        "required": True,
+                                        "options": [],
+                                        "category": "other",
+                                        "is_sensitive": False,
+                                    })
                         elif required:
+                            upsert_field_status(app_id, field_key=f_key, label=clean_label or "Resume Upload", field_type="file", status="manual_input_required", reason="No resume uploaded.", required=True, log_event=True)
                             missing_on_step.append({
                                 "field_key": f_key,
                                 "question": clean_label or "Resume file upload",
@@ -525,6 +602,8 @@ def _run_playwright_flow(
                                 "category": "other",
                                 "is_sensitive": False,
                             })
+                        else:
+                            upsert_field_status(app_id, field_key=f_key, label=clean_label or "Resume Upload", field_type="file", status="skipped", reason="Optional and no file provided.")
                         continue
 
                     # Check user-supplied answers for this specific application first
@@ -548,9 +627,27 @@ def _run_playwright_flow(
 
                     if resolved["status"] == "resolved":
                         val = str(resolved["answer"])
+                        masked_exp = mask_preview_value(clean_label, val)
+                        src_name = resolved.get("source", "candidate_profile")
                         try:
+                            cur_val = page.evaluate("([sel, ft]) => (" + READ_ACTUAL_VALUE_JS + ")(sel, ft)", [selector, f_type])
+                            already_ok, _, _ = verify_field_value(val, cur_val, f_type)
+                            if already_ok:
+                                upsert_field_status(app_id, field_key=f_key, label=clean_label, field_type=f_type, expected_value=masked_exp, actual_value=mask_preview_value(clean_label, str(cur_val or "")), status="verified", reason="Already matched in browser.", source=src_name, required=required)
+                                filled_answers.append({
+                                    "field_key": f_key,
+                                    "question_text": clean_label,
+                                    "answer_text": val,
+                                    "field_type": f_type,
+                                    "source": src_name,
+                                    "memory_id": resolved.get("memory_id"),
+                                })
+                                continue
+
+                            update_live_state(app_id, stage="filling_information", action_message=f"Filling {clean_label}...")
+                            upsert_field_status(app_id, field_key=f_key, label=clean_label, field_type=f_type, expected_value=masked_exp, status="filling", source=src_name, required=required)
+
                             if f_type == "select":
-                                # Match by label or value
                                 try:
                                     page.locator(selector).first.select_option(label=val)
                                 except Exception:
@@ -581,20 +678,55 @@ def _run_playwright_flow(
                                 elif not truthy and chk.is_checked():
                                     chk.uncheck()
                             else:
-                                page.locator(selector).first.fill(val)
+                                loc = page.locator(selector).first
+                                loc.fill(val)
+                                chk_val = page.evaluate("([sel, ft]) => (" + READ_ACTUAL_VALUE_JS + ")(sel, ft)", [selector, f_type])
+                                ok_pre, _, _ = verify_field_value(val, chk_val, f_type)
+                                if not ok_pre:
+                                    page.evaluate("([sel, v]) => (" + SET_REACT_VALUE_JS + ")(sel, v)", [selector, val])
 
-                            filled_answers.append({
-                                "field_key": f_key,
-                                "question_text": clean_label,
-                                "answer_text": val,
-                                "field_type": f_type,
-                                "source": resolved.get("source", "candidate_profile"),
-                                "memory_id": resolved.get("memory_id"),
-                            })
-                            if resolved.get("memory_id"):
-                                used_memory_ids.append(resolved["memory_id"])
+                            update_live_state(app_id, stage="verifying_information", action_message=f"Verifying {clean_label}...")
+                            actual_dom = page.evaluate("([sel, ft]) => (" + READ_ACTUAL_VALUE_JS + ")(sel, ft)", [selector, f_type])
+                            ok_ver, st_ver, rsn_ver = verify_field_value(val, actual_dom, f_type)
+                            upsert_field_status(
+                                app_id,
+                                field_key=f_key,
+                                label=clean_label,
+                                field_type=f_type,
+                                expected_value=masked_exp,
+                                actual_value=mask_preview_value(clean_label, str(actual_dom if actual_dom is not None else "")),
+                                status=st_ver,
+                                reason=rsn_ver,
+                                source=src_name,
+                                required=required,
+                                log_event=True,
+                            )
+
+                            if ok_ver:
+                                filled_answers.append({
+                                    "field_key": f_key,
+                                    "question_text": clean_label,
+                                    "answer_text": val,
+                                    "field_type": f_type,
+                                    "source": src_name,
+                                    "memory_id": resolved.get("memory_id"),
+                                })
+                                if resolved.get("memory_id"):
+                                    used_memory_ids.append(resolved["memory_id"])
+                            elif required:
+                                missing_on_step.append({
+                                    "field_key": f_key,
+                                    "question": clean_label,
+                                    "field_type": f_type,
+                                    "required": True,
+                                    "options": options,
+                                    "category": resolved.get("category", "other"),
+                                    "is_sensitive": resolved.get("is_sensitive", False),
+                                    "suggested_answer": val,
+                                })
                         except Exception as exc:
                             add_log("fill_warning", f"Could not fill {f_key}: {exc}", level="warning")
+                            upsert_field_status(app_id, field_key=f_key, label=clean_label, field_type=f_type, expected_value=masked_exp, status="failed", reason=str(exc)[:180], source=src_name, required=required, log_event=True)
                             if required:
                                 missing_on_step.append({
                                     "field_key": f_key,
@@ -607,11 +739,11 @@ def _run_playwright_flow(
                                 })
 
                     elif resolved["status"] in {"missing", "needs_confirmation"}:
-                        # Pause if field is required or is an explicit screening field
                         if required or f_type in {"select", "radio", "textarea"} or any(
                             kw in clean_label.lower()
                             for kw in ["salary", "ctc", "notice", "relocate", "authorized", "visa", "sponsor", "experience", "availability"]
                         ):
+                            upsert_field_status(app_id, field_key=f_key, label=clean_label, field_type=f_type, status="manual_input_required", reason="Candidate answer required." if resolved["status"] == "missing" else "Requires explicit confirmation.", required=required, log_event=True)
                             missing_on_step.append({
                                 "field_key": f_key,
                                 "question": clean_label,
@@ -622,6 +754,8 @@ def _run_playwright_flow(
                                 "is_sensitive": resolved.get("is_sensitive", False),
                                 "suggested_answer": resolved.get("suggested_answer"),
                             })
+                        else:
+                            upsert_field_status(app_id, field_key=f_key, label=clean_label, field_type=f_type, status="skipped", reason="Optional field with no saved answer.")
 
                 if missing_on_step:
                     add_log(
@@ -629,7 +763,7 @@ def _run_playwright_flow(
                         f"Paused at step {step_idx}: {len(missing_on_step)} question(s) need candidate input.",
                         details={"questions": [q["question"] for q in missing_on_step]},
                     )
-                    _capture(page, "waiting_for_info", f"Paused at step {step_idx} — waiting for {len(missing_on_step)} answer(s).", 75, status_override="waiting_for_info")
+                    _capture(page, "waiting_for_info", f"Paused at step {step_idx} — waiting for {len(missing_on_step)} answer(s).", 75, status_override="waiting_for_info", stage="awaiting_manual_input", force=True)
                     browser.close()
                     return _finalize(AutomationResult(
                         outcome="waiting_for_info",
@@ -667,9 +801,9 @@ def _run_playwright_flow(
                     ))
 
                 if preview_only or not auto_submit:
-                    msg = f"Preview ready ({len(filled_answers)} fields filled) — review and click Final Submit."
+                    msg = f"Preview ready ({len(filled_answers)} verified fields) — review and click Submit Application."
                     add_log("preview_ready", msg)
-                    _capture(page, "ready_to_review", msg, 92, status_override="ready_to_review")
+                    _capture(page, "ready_to_review", msg, 92, status_override="ready_to_review", stage="awaiting_review", force=True)
                     handoff = handoff_snapshot
                     browser.close()
                     return _finalize(AutomationResult(
@@ -689,7 +823,7 @@ def _run_playwright_flow(
                     submit_btn.click()
                     status_str, ref_id, evidence = _verify_submission_result(page, initial_url, adapter)
                     add_log("verification", f"Submission verification result: {status_str}", details=evidence)
-                    _capture(page, "verification", f"Submission status: {status_str.replace('_', ' ')}", 100, status_override=status_str)
+                    _capture(page, "verification", f"Submission status: {status_str.replace('_', ' ')}", 100, status_override=status_str, stage="completed" if status_str == "submitted" else "manual_intervention_required", force=True)
                     browser.close()
                     return _finalize(AutomationResult(
                         outcome=status_str,

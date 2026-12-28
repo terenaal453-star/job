@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useState } from "react";
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -29,8 +30,12 @@ import type {
 } from "@/lib/types";
 import { useAuth } from "@/components/AuthProvider";
 import { ApplicationsView } from "@/components/ApplicationsView";
-import { ApplyModal } from "@/components/ApplyModal";
 import { JobsView } from "@/components/JobsView";
+
+const ApplyModal = dynamic(
+  () => import("@/components/ApplyModal").then((m) => m.ApplyModal),
+  { ssr: false }
+);
 import {
   AutomationCenterView,
   CandidateMemoryView,
@@ -111,7 +116,7 @@ export function DashboardApp() {
 
   useEffect(() => {
     loadOverview();
-  }, [loadOverview, refreshSignal, activeNav]);
+  }, [loadOverview, refreshSignal]);
 
   async function toggleDarkMode() {
     const next = !darkMode;

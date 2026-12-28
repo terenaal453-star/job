@@ -28,17 +28,28 @@ from django.db.models import Q
 from apps.candidate_memory.services import record_memory_usage, resolve_question_answer
 from core.security import sanitize_untrusted_text
 from .adapters import select_adapter
+from .browser_manager import (
+    find_firefox_binary,
+    find_preferred_chromium,
+    get_browser_environment,
+    get_user_profile_dir,
+    is_profile_locked,
+    launch_visible_browser,
+)
 from .engine import AutomationResult, INSPECT_FIELDS_JS, _build_handoff_payload
-from .live_preview import init_live_state, update_live_state
+from .field_verifier import (
+    READ_ACTUAL_VALUE_JS,
+    SET_REACT_VALUE_JS,
+    mask_preview_value,
+    verify_field_value,
+)
+from .live_preview import init_live_state, update_live_state, upsert_field_status
 
 logger = logging.getLogger(__name__)
 
 
 def _user_profile_dir(user, portal_key: str) -> Path:
-    safe_key = re.sub(r"[^a-z0-9._-]+", "_", (portal_key or "default").lower())
-    path = Path(settings.BROWSER_PROFILE_ROOT) / "selenium" / str(user.id) / safe_key
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    return get_user_profile_dir("selenium", str(user.id), portal_key)
 
 
 def _png_to_jpeg(png_bytes: bytes, quality: int = 58) -> bytes:
@@ -53,19 +64,8 @@ def _png_to_jpeg(png_bytes: bytes, quality: int = 58) -> bytes:
 
 
 def _find_chrome_binary() -> str | None:
-    """Locate system Chrome/Chromium or Playwright's downloaded Chromium binary."""
-    for candidate in ["/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser"]:
-        if Path(candidate).exists():
-            return candidate
-    pw_cache = Path.home() / ".cache" / "ms-playwright"
-    if pw_cache.exists():
-        for exe in sorted(pw_cache.glob("chromium-*/chrome-linux64/chrome"), reverse=True):
-            if exe.exists():
-                return str(exe)
-        for exe in sorted(pw_cache.glob("chromium-*/chrome-linux/chrome"), reverse=True):
-            if exe.exists():
-                return str(exe)
-    return None
+    """Locate system Chrome/Chromium or Playwright-managed Chromium cross-platform."""
+    return find_preferred_chromium()
 
 
 def create_selenium_driver(headless: bool = True, profile_dir: Path | None = None):
@@ -205,17 +205,16 @@ def get_selenium_status(user) -> dict[str, Any]:
         "apna": "https://apna.co/jobs",
     }
 
-    chrome_bin = _find_chrome_binary()
-    ff_bin = Path("/usr/bin/firefox").exists()
-    display_ok = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+    env_info = get_browser_environment()
+    chrome_bin = env_info["chrome_binary"] or None
+    ff_bin = bool(find_firefox_binary())
+    display_ok = env_info["display_available"]
 
     seen_codes: set[str] = set()
     items = []
 
     def _has_profile_data(code: str) -> bool:
-        pdir = Path(settings.BROWSER_PROFILE_ROOT) / "selenium" / str(user.id) / code
-        if not pdir.exists():
-            return False
+        pdir = get_user_profile_dir("selenium", str(user.id), code)
         try:
             return any(pdir.iterdir())
         except Exception:
@@ -268,10 +267,17 @@ def get_selenium_status(user) -> dict[str, Any]:
         })
 
     return {
+        "os": env_info["os"],
+        "is_windows": env_info["is_windows"],
         "chrome_available": bool(chrome_bin),
         "chrome_binary": chrome_bin or "",
+        "system_chrome_path": env_info["system_chrome_path"],
+        "playwright_chromium_installed": env_info["playwright_chromium_installed"],
+        "playwright_chromium_path": env_info["playwright_chromium_path"],
         "firefox_available": ff_bin,
         "display_available": display_ok,
+        "install_command": env_info["install_command"],
+        "missing_browser_message": env_info["missing_browser_message"],
         "resume_query": query_terms,
         "resume_location": location_term,
         "resume_skills": skills,
@@ -454,12 +460,17 @@ def execute_selenium_application(
     def add_log(step: str, msg: str, level: str = "info", details: dict | None = None):
         logs.append({"step": step, "message": msg, "level": level, "details": details or {}})
 
-    def _capture(driver, step: str, msg: str, pct: int, status_override: str | None = None):
+    def _capture(driver, step: str, msg: str, pct: int, status_override: str | None = None, *, stage: str | None = None, force: bool = False):
         jpg = None
         cur_url = job.apply_url
+        cur_title = ""
         if driver is not None:
             try:
                 cur_url = driver.current_url or job.apply_url
+            except Exception:
+                pass
+            try:
+                cur_title = driver.title or ""
             except Exception:
                 pass
             try:
@@ -469,23 +480,45 @@ def execute_selenium_application(
         update_live_state(
             app_id,
             step=step,
+            stage=stage or step,
             action_message=msg,
             current_url=cur_url,
+            page_title=cur_title,
             progress_pct=pct,
             status=status_override,
             screenshot_bytes=jpg or None,
+            min_frame_interval_s=0.6,
+            force_frame=force,
+        )
+
+    locked, lock_msg = is_profile_locked(profile_dir, engine="selenium", user_id=str(user.id), portal_code=_portal_code_for_url(job.apply_url, adapter.code))
+    if locked:
+        add_log("profile_locked", lock_msg, level="warning")
+        update_live_state(app_id, step="profile_locked", stage="manual_intervention_required", action_message=lock_msg, progress_pct=100, status="application_failed")
+        return AutomationResult(
+            outcome="failed",
+            adapter_code=f"selenium:{adapter.code}",
+            error_message=lock_msg,
+            handoff_payload=handoff_snapshot,
+            logs=logs,
         )
 
     add_log("engine_selected", f"Running Selenium WebDriver ({adapter.name}) — mode={'preview' if preview_only else 'submit'}.")
-    update_live_state(app_id, step="engine_selected", action_message="Launching Selenium WebDriver...", progress_pct=10)
+    update_live_state(app_id, step="engine_selected", stage="initializing_browser", action_message="Launching Selenium WebDriver...", progress_pct=10)
 
     driver = None
     try:
+        from selenium.webdriver.support.ui import WebDriverWait
+        from selenium.webdriver.support import expected_conditions as EC
+
         driver = create_selenium_driver(headless=getattr(settings, "PLAYWRIGHT_HEADLESS", True), profile_dir=profile_dir)
-        update_live_state(app_id, step="navigate", action_message=f"Opening {domain} with Selenium...", current_url=job.apply_url, progress_pct=20)
+        update_live_state(app_id, step="navigate", stage="opening_application", action_message=f"Opening {domain} with Selenium...", current_url=job.apply_url, progress_pct=20)
         driver.get(job.apply_url)
-        time.sleep(1.5)
-        _capture(driver, "page_loaded", f"Loaded {domain} via Selenium — checking form...", 32)
+        try:
+            WebDriverWait(driver, 6).until(EC.presence_of_element_located((By.CSS_SELECTOR, "input, textarea, select, button")))
+        except Exception:
+            pass
+        _capture(driver, "page_loaded", f"Loaded {domain} via Selenium — checking form...", 32, stage="page_loaded", force=True)
 
         gated, gate_reason = _detect_security_gate_selenium(driver)
         if gated:
@@ -502,7 +535,18 @@ def execute_selenium_application(
 
         fields = driver.execute_script(f"return ({INSPECT_FIELDS_JS})();") or []
         add_log("form_detected", f"Selenium detected {len(fields)} form field(s).")
-        _capture(driver, "form_detected", f"Detected {len(fields)} form field(s)...", 42)
+        update_live_state(app_id, step="form_detected", stage="detecting_form", action_message=f"Detected {len(fields)} form field(s).", progress_pct=42)
+        for f_seed in fields:
+            seed_lbl, _ = sanitize_untrusted_text(f_seed.get("label") or f_seed.get("field_key") or "", max_length=160)
+            upsert_field_status(
+                app_id,
+                field_key=f_seed.get("field_key", ""),
+                label=seed_lbl,
+                field_type=f_seed.get("field_type", "text"),
+                actual_value=mask_preview_value(seed_lbl, str(f_seed.get("current_value") or "")),
+                status="pending",
+                required=bool(f_seed.get("required")),
+            )
 
         if not fields:
             # Try clicking an Apply button to open the form
@@ -544,20 +588,39 @@ def execute_selenium_application(
 
             if f_type == "file":
                 if resume_path and Path(resume_path).exists():
+                    expected_name = Path(resume_path).name
+                    update_live_state(app_id, stage="uploading_resume", action_message=f"Uploading {expected_name}...")
+                    upsert_field_status(app_id, field_key=f_key, label=clean_label or "Resume Upload", field_type="file", expected_value=expected_name, status="filling", source="resume_file", required=required)
                     try:
                         el = driver.find_element(By.CSS_SELECTOR, selector)
                         el.send_keys(str(Path(resume_path).resolve()))
-                        filled_answers.append({
-                            "field_key": f_key,
-                            "question_text": clean_label or "Resume Upload",
-                            "answer_text": Path(resume_path).name,
-                            "field_type": "file",
-                            "source": "resume_file",
-                        })
-                        add_log("file_uploaded", f"Uploaded resume {Path(resume_path).name}")
+                        actual_file = driver.execute_script(f"return ({READ_ACTUAL_VALUE_JS})(arguments[0], arguments[1]);", selector, "file")
+                        ok_file, st_file, rsn_file = verify_field_value(expected_name, actual_file, "file")
+                        upsert_field_status(app_id, field_key=f_key, label=clean_label or "Resume Upload", field_type="file", expected_value=expected_name, actual_value=str(actual_file or ""), status=st_file, reason=rsn_file, source="resume_file", required=required, log_event=True)
+                        if ok_file:
+                            filled_answers.append({
+                                "field_key": f_key,
+                                "question_text": clean_label or "Resume Upload",
+                                "answer_text": expected_name,
+                                "field_type": "file",
+                                "source": "resume_file",
+                            })
+                            add_log("file_uploaded", f"Uploaded and verified resume {expected_name}")
+                        elif required:
+                            missing_questions.append({
+                                "field_key": f_key,
+                                "question": clean_label or "Resume file upload",
+                                "field_type": "file",
+                                "required": True,
+                                "options": [],
+                                "category": "other",
+                                "is_sensitive": False,
+                            })
                     except Exception as exc:
                         add_log("file_warning", f"Could not upload file to {f_key}: {exc}", level="warning")
+                        upsert_field_status(app_id, field_key=f_key, label=clean_label or "Resume Upload", field_type="file", expected_value=expected_name, status="failed", reason=str(exc)[:180], source="resume_file", required=required, log_event=True)
                 elif required:
+                    upsert_field_status(app_id, field_key=f_key, label=clean_label or "Resume Upload", field_type="file", status="manual_input_required", reason="No resume uploaded.", required=True, log_event=True)
                     missing_questions.append({
                         "field_key": f_key,
                         "question": clean_label or "Resume file upload",
@@ -567,6 +630,8 @@ def execute_selenium_application(
                         "category": "other",
                         "is_sensitive": False,
                     })
+                else:
+                    upsert_field_status(app_id, field_key=f_key, label=clean_label or "Resume Upload", field_type="file", status="skipped", reason="Optional and no file provided.")
                 continue
 
             supplied_val = supplied_answers.get(f_key) or supplied_answers.get(clean_label)
@@ -577,7 +642,26 @@ def execute_selenium_application(
 
             if resolved["status"] == "resolved":
                 val = str(resolved["answer"])
+                masked_exp = mask_preview_value(clean_label, val)
+                src_name = resolved.get("source", "candidate_profile")
                 try:
+                    cur_val = driver.execute_script(f"return ({READ_ACTUAL_VALUE_JS})(arguments[0], arguments[1]);", selector, f_type)
+                    already_ok, _, _ = verify_field_value(val, cur_val, f_type)
+                    if already_ok:
+                        upsert_field_status(app_id, field_key=f_key, label=clean_label, field_type=f_type, expected_value=masked_exp, actual_value=mask_preview_value(clean_label, str(cur_val or "")), status="verified", reason="Already matched in browser.", source=src_name, required=required)
+                        filled_answers.append({
+                            "field_key": f_key,
+                            "question_text": clean_label,
+                            "answer_text": val,
+                            "field_type": f_type,
+                            "source": src_name,
+                            "memory_id": resolved.get("memory_id"),
+                        })
+                        continue
+
+                    update_live_state(app_id, stage="filling_information", action_message=f"Filling {clean_label}...")
+                    upsert_field_status(app_id, field_key=f_key, label=clean_label, field_type=f_type, expected_value=masked_exp, status="filling", source=src_name, required=required)
+
                     if f_type == "select":
                         sel = Select(driver.find_element(By.CSS_SELECTOR, selector))
                         try:
@@ -606,19 +690,53 @@ def execute_selenium_application(
                         el = driver.find_element(By.CSS_SELECTOR, selector)
                         el.clear()
                         el.send_keys(val)
+                        chk_val = driver.execute_script(f"return ({READ_ACTUAL_VALUE_JS})(arguments[0], arguments[1]);", selector, f_type)
+                        ok_pre, _, _ = verify_field_value(val, chk_val, f_type)
+                        if not ok_pre:
+                            driver.execute_script(f"({SET_REACT_VALUE_JS})(arguments[0], arguments[1]);", selector, val)
 
-                    filled_answers.append({
-                        "field_key": f_key,
-                        "question_text": clean_label,
-                        "answer_text": val,
-                        "field_type": f_type,
-                        "source": resolved.get("source", "candidate_profile"),
-                        "memory_id": resolved.get("memory_id"),
-                    })
-                    if resolved.get("memory_id"):
-                        used_memory_ids.append(resolved["memory_id"])
+                    update_live_state(app_id, stage="verifying_information", action_message=f"Verifying {clean_label}...")
+                    actual_dom = driver.execute_script(f"return ({READ_ACTUAL_VALUE_JS})(arguments[0], arguments[1]);", selector, f_type)
+                    ok_ver, st_ver, rsn_ver = verify_field_value(val, actual_dom, f_type)
+                    upsert_field_status(
+                        app_id,
+                        field_key=f_key,
+                        label=clean_label,
+                        field_type=f_type,
+                        expected_value=masked_exp,
+                        actual_value=mask_preview_value(clean_label, str(actual_dom if actual_dom is not None else "")),
+                        status=st_ver,
+                        reason=rsn_ver,
+                        source=src_name,
+                        required=required,
+                        log_event=True,
+                    )
+
+                    if ok_ver:
+                        filled_answers.append({
+                            "field_key": f_key,
+                            "question_text": clean_label,
+                            "answer_text": val,
+                            "field_type": f_type,
+                            "source": src_name,
+                            "memory_id": resolved.get("memory_id"),
+                        })
+                        if resolved.get("memory_id"):
+                            used_memory_ids.append(resolved["memory_id"])
+                    elif required:
+                        missing_questions.append({
+                            "field_key": f_key,
+                            "question": clean_label,
+                            "field_type": f_type,
+                            "required": True,
+                            "options": options,
+                            "category": resolved.get("category", "other"),
+                            "is_sensitive": resolved.get("is_sensitive", False),
+                            "suggested_answer": val,
+                        })
                 except Exception as exc:
                     add_log("fill_warning", f"Could not fill {f_key}: {exc}", level="warning")
+                    upsert_field_status(app_id, field_key=f_key, label=clean_label, field_type=f_type, expected_value=masked_exp, status="failed", reason=str(exc)[:180], source=src_name, required=required, log_event=True)
                     if required:
                         missing_questions.append({
                             "field_key": f_key,
@@ -634,6 +752,7 @@ def execute_selenium_application(
                     kw in clean_label.lower()
                     for kw in ["salary", "ctc", "notice", "relocate", "authorized", "visa", "sponsor", "experience", "availability"]
                 ):
+                    upsert_field_status(app_id, field_key=f_key, label=clean_label, field_type=f_type, status="manual_input_required", reason="Candidate answer required." if resolved["status"] == "missing" else "Requires explicit confirmation.", required=required, log_event=True)
                     missing_questions.append({
                         "field_key": f_key,
                         "question": clean_label,
@@ -644,9 +763,11 @@ def execute_selenium_application(
                         "is_sensitive": resolved.get("is_sensitive", False),
                         "suggested_answer": resolved.get("suggested_answer"),
                     })
+                else:
+                    upsert_field_status(app_id, field_key=f_key, label=clean_label, field_type=f_type, status="skipped", reason="Optional field with no saved answer.")
 
         # Capture the filled form screenshot for Preview!
-        _capture(driver, "form_filled", f"Filled {len(filled_answers)} field(s).", 80)
+        _capture(driver, "form_filled", f"Filled & verified {len(filled_answers)} field(s).", 80, stage="verifying_information", force=True)
 
         for mid in used_memory_ids:
             try:
@@ -672,9 +793,11 @@ def execute_selenium_application(
             _capture(
                 driver,
                 "ready_to_review",
-                f"Preview ready ({len(filled_answers)} fields filled) — review and click Final Submit.",
+                f"Preview ready ({len(filled_answers)} verified fields) — review and click Submit Application.",
                 92,
                 status_override="ready_to_review",
+                stage="awaiting_review",
+                force=True,
             )
             return AutomationResult(
                 outcome="ready_to_review",
@@ -915,26 +1038,7 @@ def scan_page_jobs_with_selenium(user, url: str, portal_code: str = "company_car
 
 def launch_interactive_login_browser(user, url: str, portal_code: str) -> dict[str, Any]:
     """
-    Launch a visible local browser window bound to the user's own Selenium profile
-    directory so the candidate can sign in manually (OTP/2FA/CAPTCHA handled directly
-    by the user). JobPilot never reads or stores portal passwords.
+    Launch a visible native desktop browser window (Windows 10/11 or Linux) bound to
+    the user's isolated Selenium profile directory. Zero plaintext passwords stored.
     """
-    profile_dir = _user_profile_dir(user, portal_code)
-    chrome_bin = _find_chrome_binary()
-    display = os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
-    if not display:
-        return {
-            "launched": False,
-            "profile_dir": str(profile_dir),
-            "message": "No graphical display (DISPLAY) detected in this environment. Open the portal directly on your desktop or attach browser storage state.",
-        }
-
-    if chrome_bin:
-        subprocess.Popen([chrome_bin, f"--user-data-dir={profile_dir}", url], start_new_session=True)
-        return {"launched": True, "browser": "chromium", "profile_dir": str(profile_dir), "message": f"Opened Chromium login session for {portal_code}. Sign in manually, then close or run Selenium Scan."}
-
-    if Path("/usr/bin/firefox").exists():
-        subprocess.Popen(["/usr/bin/firefox", "-profile", str(profile_dir), "-no-remote", url], start_new_session=True)
-        return {"launched": True, "browser": "firefox", "profile_dir": str(profile_dir), "message": f"Opened Firefox login session for {portal_code}. Sign in manually, then run Selenium Scan."}
-
-    return {"launched": False, "profile_dir": str(profile_dir), "message": "No local Chrome/Firefox executable found."}
+    return launch_visible_browser(user, url, portal_code=portal_code, engine="selenium")

@@ -311,22 +311,20 @@ def initiate_or_resume_application(
             return app_obj
 
     app = _retry_db(_upsert_app)
-    init_live_state(str(app.id), job.apply_url, owner_id=str(user.id))
-
     prefs = getattr(user, "preferences", None)
-    if mode == "preview":
-        preview_only = True
-        auto_submit = False
-    elif mode == "submit":
+    # Non-negotiable safety: clicking Apply ALWAYS pauses in Review/Preview mode unless
+    # the user explicitly triggers final submission (mode="submit" / confirm-submit).
+    if mode == "submit":
         preview_only = False
         auto_submit = True
     else:
-        auto_submit = bool(prefs.auto_submit_when_confident) if prefs else True
-        preview_only = not auto_submit
+        preview_only = True
+        auto_submit = False
 
     browser_engine = (engine_override or (getattr(prefs, "browser_engine", "playwright") if prefs else "playwright")).lower()
     if browser_engine not in {"playwright", "selenium"}:
         browser_engine = "playwright"
+    init_live_state(str(app.id), job.apply_url, owner_id=str(user.id), engine=browser_engine)
 
     if async_mode:
         app_id = app.id
